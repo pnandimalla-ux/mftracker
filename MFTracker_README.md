@@ -424,6 +424,9 @@ exchange_order_id, remarks, tag
 **Parsing rules:**
 - Import only: `status = 'COMPLETE'` AND `units > 0` AND `transaction_mode = 'BUY'`
 - Skip: `REJECTED`, `CANCELLED` orders
+- Scheme codes are resolved by ISIN (`src/lib/schemeResolver.ts`), never by name alone: `KNOWN_ISIN_MAP` → AMFI's `NAVAll.txt` → strict mfapi.in name search, accepted only if `meta.isin_growth` equals the CSV's ISIN → otherwise no code, with a warning in the preview
+- A fund the same owner already holds under a different scheme code is blocked (preview and confirm route) until the saved records are corrected
+- `npm run check:isin -- <csv path>` shows each fund's code, AMFI name and saved code without writing anything
 - SIP vs lumpsum (`buyLotType` in `src/lib/parsers/coinCsvParser.ts`) — first match wins, for COMPLETE, PROCESSING and CANCELLED BUY rows:
   1. tag contains `coiniossip` → SIP (set up in the iOS app)
   2. tag starts with `{`, e.g. `{"tag": ["coinweb"]}` → lumpsum

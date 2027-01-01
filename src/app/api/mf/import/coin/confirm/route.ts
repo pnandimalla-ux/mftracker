@@ -1,11 +1,12 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { createServiceClient } from "@/lib/supabase/service";
-import { fetchSchemeMeta, refreshNavCache } from "@/lib/mfapi";
+import { fetchSchemeIsin, fetchSchemeMeta, refreshNavCache, sameFundName } from "@/lib/mfapi";
 import { syncNewFund } from "@/lib/peers/tier3Sync";
 import { isRealSchemeCode } from "@/lib/peers/peerSync";
 import { derivePeerGroup } from "@/lib/peers/peerGroup";
 import { CATEGORY_OPTIONS } from "@/lib/categoryOptions";
+import { findSchemeConflicts, type FundIdentity, type SavedFund } from "@/lib/schemeConflicts";
 import { PENDING_MATCH_DAYS, reconcilePending, type SettleEvidence } from "@/lib/pendingMatch";
 
 export const maxDuration = 60;
@@ -298,48 +299,48 @@ function cleanImportFilename(raw: unknown): string {
   return cleaned || DEFAULT_IMPORT_FILENAME;
 }
 
-// A fund the parser couldn't resolve (mfapi.in name search missed or timed
-// out) arrives with scheme_code null. Minting a fresh manual-* code for it on
-// every import defeated the duplicate check above, so each re-upload of the
-// same CSV re-inserted its lots. Reuse the code already stored for the same
-// fund name instead: a real code held by either owner first, else this
-// owner's existing manual-* code. Mutates `funds` in place.
-async function resolveMissingSchemeCodes(
-  supabase: ReturnType<typeof createClient>,
-  userId: string,
-  funds: ConfirmFund[]
-) {
-  const unresolved = funds.filter((f) => !f.scheme_code);
-  if (unresolved.length === 0) return;
+const SAVED_PAGE_SIZE = 1000;
 
-  const { data, error } = await supabase
-    .from("mf_holdings")
-    .select("owner, scheme_code, scheme_name")
-    .eq("user_id", userId);
-  if (error) {
-    console.error("Failed to load holdings for scheme_code reuse:", error.message);
-    return;
+// Distinct owner + name + code in mf_holdings. Throws if it can't be read in
+// full: the conflict check must not pass on partial data.
+async function loadSavedFunds(supabase: ReturnType<typeof createClient>, userId: string): Promise<SavedFund[]> {
+  const saved = new Map<string, SavedFund>();
+  for (let from = 0; ; from += SAVED_PAGE_SIZE) {
+    const { data, error } = await supabase
+      .from("mf_holdings")
+      .select("owner, scheme_code, scheme_name")
+      .eq("user_id", userId)
+      .order("id", { ascending: true })
+      .range(from, from + SAVED_PAGE_SIZE - 1);
+    if (error) throw new Error(`Failed to load saved funds: ${error.message}`);
+    for (const row of data ?? []) saved.set(`${row.owner}|${row.scheme_code}|${row.scheme_name}`, row as SavedFund);
+    if ((data ?? []).length < SAVED_PAGE_SIZE) return Array.from(saved.values());
   }
+}
 
-  const normalize = (name: unknown) => String(name ?? "").trim().toLowerCase();
-  const realByName = new Map<string, string>();
-  const manualByOwnerName = new Map<string, string>();
-  for (const row of data ?? []) {
-    const code = typeof row.scheme_code === "string" ? row.scheme_code : "";
-    const name = normalize(row.scheme_name);
-    if (!code || !name) continue;
-    if (isRealSchemeCode(code)) {
-      if (!realByName.has(name)) realByName.set(name, code);
-    } else {
-      const key = `${row.owner}:${name}`;
-      if (!manualByOwnerName.has(key)) manualByOwnerName.set(key, code);
-    }
-  }
-
-  for (const fund of unresolved) {
-    const name = normalize(fund.scheme_name);
-    fund.scheme_code = realByName.get(name) ?? manualByOwnerName.get(`${fund.owner}:${name}`) ?? null;
-  }
+// A fund the parser couldn't resolve arrives with scheme_code null. Minting a
+// fresh manual-* code for it on every import defeated the duplicate check, so
+// each re-upload re-inserted its lots. Reuse the code already saved for the
+// same fund name (either owner) — but only once mfapi.in confirms its ISIN;
+// otherwise this owner's existing manual-* code. Mutates the items in place.
+async function resolveMissingSchemeCodes(items: FundIdentity[], saved: SavedFund[], reuseManual: boolean) {
+  await Promise.all(
+    items
+      .filter((i) => !i.scheme_code)
+      .map(async (item) => {
+        const matches = saved.filter((s) => sameFundName(s.scheme_name, item.scheme_name));
+        const realCodes = Array.from(new Set(matches.map((s) => s.scheme_code).filter(isRealSchemeCode)));
+        for (const code of item.isin ? realCodes : []) {
+          if ((await fetchSchemeIsin(code)) === item.isin) {
+            item.scheme_code = code;
+            return;
+          }
+        }
+        if (!reuseManual) return;
+        item.scheme_code =
+          matches.find((s) => s.owner === item.owner && !isRealSchemeCode(s.scheme_code))?.scheme_code ?? null;
+      })
+  );
 }
 
 // Applies SELL rows that had no corresponding BUY row in this CSV against
@@ -454,7 +455,10 @@ export async function POST(request: Request) {
     const validCancelled = parseCancelledOrders(cancelled_orders);
     const hasPendingInput = validPending.length > 0 || validCancelled.length > 0;
 
-    if (!Array.isArray(funds) || (funds.length === 0 && (check_only || !hasPendingInput))) {
+    const hasSells = Array.isArray(sells) && sells.length > 0;
+    const canBeEmpty = hasPendingInput || (!!check_only && hasSells);
+
+    if (!Array.isArray(funds) || (funds.length === 0 && !canBeEmpty)) {
       return NextResponse.json({ error: "At least one fund is required" }, { status: 400 });
     }
 
@@ -495,23 +499,41 @@ export async function POST(request: Request) {
       });
     }
 
-    if (validFunds.length === 0 && (check_only || !hasPendingInput)) {
+    if (validFunds.length === 0 && !canBeEmpty) {
       return NextResponse.json({ error: "No valid funds to import" }, { status: 400 });
     }
 
-    await resolveMissingSchemeCodes(supabase, user.id, validFunds);
+    // Sells and pending orders are checked like funds: a sale of a fund saved
+    // under another code would be recorded without reducing anything.
+    const sellFunds = (hasSells ? (sells as RawConfirmSell[]) : []).filter(
+      (r) => r && (r.owner === "praveen" || r.owner === "geetha") && typeof r.scheme_name === "string"
+    ) as (RawConfirmSell & FundIdentity)[];
+    const savedFunds = await loadSavedFunds(supabase, user.id);
+    await resolveMissingSchemeCodes(validFunds, savedFunds, true);
+    await resolveMissingSchemeCodes([...validPending, ...sellFunds], savedFunds, false);
+    const conflicts = findSchemeConflicts([...validFunds, ...validPending, ...sellFunds], savedFunds);
     const duplicateCounts = await findDuplicates(supabase, user.id, validFunds);
 
     if (check_only) {
       const duplicates = validFunds
-        .filter((f) => f.scheme_code && duplicateCounts.has(`${f.owner}:${f.scheme_code}`))
+        .filter((f) => !f.fully_exited && f.scheme_code && duplicateCounts.has(`${f.owner}:${f.scheme_code}`))
         .map((f) => ({
           scheme_name: f.scheme_name,
           owner: f.owner,
           scheme_code: f.scheme_code,
           existing_lot_count: duplicateCounts.get(`${f.owner}:${f.scheme_code}`) ?? 0,
         }));
-      return NextResponse.json({ duplicates });
+      return NextResponse.json({ duplicates, conflicts });
+    }
+
+    if (conflicts.length > 0) {
+      const list = conflicts
+        .map((c) => `${c.scheme_name} (saved as ${c.saved_codes.join(", ")}, this CSV: ${c.scheme_code ?? "not verified"})`)
+        .join("; ");
+      return NextResponse.json(
+        { error: `Nothing was imported. Already saved under a different scheme code: ${list}`, conflicts },
+        { status: 409 }
+      );
     }
 
     const action: DuplicateAction =

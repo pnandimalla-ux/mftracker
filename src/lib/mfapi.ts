@@ -60,6 +60,20 @@ export async function fetchSchemeMeta(schemeCode: string): Promise<MfapiSchemeMe
   }
 }
 
+// The growth ISIN mfapi.in lists for a scheme code — used to confirm a code
+// found by name. Null when it lists none or can't be reached.
+export async function fetchSchemeIsin(schemeCode: string): Promise<string | null> {
+  try {
+    const res = await fetchWithTimeout(`https://api.mfapi.in/mf/${schemeCode}/latest`);
+    if (!res.ok) return null;
+    const isin = (await res.json())?.meta?.isin_growth;
+    return typeof isin === "string" && isin.trim() ? isin.trim().toUpperCase() : null;
+  } catch (err) {
+    console.error(`fetchSchemeIsin(${schemeCode}) failed:`, err);
+    return null;
+  }
+}
+
 interface MfapiSearchResult {
   schemeCode?: number | string;
   schemeName?: string;
@@ -83,6 +97,12 @@ function nameTokens(name: string): string[] {
     .replace(/[^a-z0-9 ]+/g, " ")
     .split(/\s+/)
     .filter((t) => t && !NAME_NOISE_WORDS.has(t));
+}
+
+// Same fund apart from spelling and plan / option words.
+export function sameFundName(a: string, b: string): boolean {
+  const key = (name: string) => Array.from(new Set(nameTokens(name))).sort().join(" ");
+  return key(a) !== "" && key(a) === key(b);
 }
 
 // Share of the query's tokens present in the candidate, penalised slightly
@@ -139,8 +159,8 @@ async function runMfapiSearch(q: string): Promise<MfapiSearchResult[]> {
 //
 // `strict` applies that confidence bar to the literal search too and never
 // falls back to an arbitrary first result — used when silently re-pointing
-// existing lots (navSync), where nobody reviews the match. Imports keep the
-// lenient behaviour because the user confirms the preview before saving.
+// existing lots (navSync), where nobody reviews the match, and by Coin imports,
+// which also check the match's ISIN (schemeResolver).
 const CONFIDENT_MATCH_SCORE = 0.75;
 
 export async function searchDirectGrowthScheme(

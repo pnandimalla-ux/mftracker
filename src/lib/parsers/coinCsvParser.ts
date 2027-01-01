@@ -1,7 +1,7 @@
 import Papa from "papaparse";
 import { detectCategory } from "@/lib/analysis/fundCategoriser";
-import { searchDirectGrowthScheme } from "@/lib/mfapi";
 import { KNOWN_ISIN_MAP } from "@/lib/peers/isinMapping";
+import { resolveSchemeCodes } from "@/lib/schemeResolver";
 import type { Owner } from "@/types/mf";
 
 export type LotType = "sip" | "lumpsum" | "sell";
@@ -108,12 +108,20 @@ export interface CancelledOrder {
   sip_source: string;
 }
 
+// A fund whose scheme code couldn't be confirmed by ISIN (scheme_code null).
+export interface UnresolvedFund {
+  isin: string;
+  scheme_name: string;
+  reason: string;
+}
+
 export interface CoinParseResult {
   funds: CoinFund[];
   excluded_etfs: ExcludedRow[];
   sell_transactions: SellRow[];
   pending_orders: PendingOrder[];
   cancelled_orders: CancelledOrder[];
+  unresolved_funds: UnresolvedFund[];
   total_invested: number;
   owner_split: { praveen: number; geetha: number };
   date_range: { from: string; to: string };
@@ -385,35 +393,19 @@ export async function parseCoinCsv(csvText: string): Promise<CoinParseResult> {
 
   const groupList = Array.from(groups.values());
 
-  // Resolve every ISIN mfapi.in doesn't already have a known scheme_code for
-  // concurrently, up front — the loop below used to `await`
-  // searchDirectGrowthScheme() one ISIN at a time, which at ~1-2s per call
-  // was slow enough (16+ unknown ISINs) to blow past Vercel's 60s function
-  // timeout on a large CSV. A single Promise.all resolves them all in a
-  // couple of seconds regardless of how many there are.
-  const searchCache = new Map<string, string | null>();
-  const unknownIsinRows = new Map<string, { scheme_name: string }>();
-  for (const rows of groupList) {
-    const isin = rows[0].isin;
-    if (!KNOWN_ISIN_MAP[isin] && !unknownIsinRows.has(isin)) {
-      unknownIsinRows.set(isin, rows[0]);
-    }
+  // Every fund's scheme code, by ISIN. Pending orders are included: a fund
+  // that only has PROCESSING rows in this CSV still needs one.
+  const nameByIsin = new Map<string, string>();
+  for (const row of [...groupList.map((rows) => rows[0]), ...pendingRows]) {
+    if (!nameByIsin.has(row.isin)) nameByIsin.set(row.isin, normalizeSchemeName(row.scheme_name));
   }
-  // Pending orders resolve in the same batch — a fund that only has
-  // PROCESSING rows in this CSV still needs a scheme_code.
-  for (const row of pendingRows) {
-    if (!KNOWN_ISIN_MAP[row.isin] && !unknownIsinRows.has(row.isin)) {
-      unknownIsinRows.set(row.isin, row);
+  const resolutions = await resolveSchemeCodes(nameByIsin);
+  const unresolved_funds: UnresolvedFund[] = [];
+  resolutions.forEach((r, isin) => {
+    if (!r.scheme_code) {
+      unresolved_funds.push({ isin, scheme_name: nameByIsin.get(isin) ?? isin, reason: r.reason ?? "" });
     }
-  }
-
-  await Promise.all(
-    Array.from(unknownIsinRows.entries()).map(async ([isin, row]) => {
-      const name = normalizeSchemeName(row.scheme_name);
-      const match = await searchDirectGrowthScheme(name);
-      searchCache.set(isin, match?.scheme_code ?? null);
-    })
-  );
+  });
 
   const funds: CoinFund[] = [];
   const sell_transactions: SellRow[] = [];
@@ -435,8 +427,7 @@ export async function parseCoinCsv(csvText: string): Promise<CoinParseResult> {
       category_confidence = "high";
       amc = known.amc;
     } else {
-      // Already resolved above — no await left in this loop.
-      scheme_code = searchCache.get(isin) ?? null;
+      scheme_code = resolutions.get(isin)?.scheme_code ?? null;
       const detection = detectCategory(cleanedName);
       category = detection.category;
       category_confidence = detection.confidence;
@@ -600,7 +591,7 @@ export async function parseCoinCsv(csvText: string): Promise<CoinParseResult> {
     return {
       isin: row.isin,
       scheme_name: cleanedName,
-      scheme_code: known ? known.scheme_code : searchCache.get(row.isin) ?? null,
+      scheme_code: resolutions.get(row.isin)?.scheme_code ?? null,
       owner: ownerFor(row.client_id),
       category: known ? known.category : detectCategory(cleanedName).category,
       amc: known ? known.amc : extractAmc(cleanedName),
@@ -639,6 +630,7 @@ export async function parseCoinCsv(csvText: string): Promise<CoinParseResult> {
     sell_transactions,
     pending_orders,
     cancelled_orders,
+    unresolved_funds,
     total_invested,
     owner_split,
     date_range: { from: allDates[0] ?? "", to: allDates[allDates.length - 1] ?? "" },

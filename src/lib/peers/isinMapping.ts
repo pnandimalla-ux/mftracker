@@ -2,8 +2,8 @@
 // Praveen/Geetha's portfolio, so importing them from a Coin CSV never has to
 // round-trip through mfapi.in's fuzzy name search. Every scheme_code below
 // was verified live against mfapi.in's meta.isin_growth for that code before
-// being added here (not guessed) — see coinCsvParser.ts for the fallback
-// path (mfapi.in search by scheme name) used for ISINs not listed here.
+// being added here (not guessed) — see schemeResolver.ts for how ISINs not
+// listed here are resolved.
 export interface KnownIsinFund {
   scheme_code: string;
   scheme_name: string;
@@ -59,5 +59,12 @@ export const KNOWN_ISIN_MAP: Record<string, KnownIsinFund> = {
     scheme_name: "ICICI Prudential Technology Fund - Direct Plan - Growth",
     category: "Sectoral/Thematic",
     amc: "ICICI Pru",
+  },
+  // Name kept as already saved, so new lots group with the existing ones.
+  INF174KA1PD4: {
+    scheme_code: "152064",
+    scheme_name: "Kotak Multi Asset Allocation Fund",
+    category: "Multi Asset Allocation",
+    amc: "Kotak",
   },
 };

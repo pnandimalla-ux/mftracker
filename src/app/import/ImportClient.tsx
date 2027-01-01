@@ -18,7 +18,9 @@ import type {
   LotType,
   PendingOrder,
   SellRow,
+  UnresolvedFund,
 } from "@/lib/parsers/coinCsvParser";
+import type { SchemeConflict } from "@/lib/schemeConflicts";
 import type { MFCASImport, Owner, SIPFrequency } from "@/types/mf";
 import { CATEGORY_OPTIONS } from "@/lib/categoryOptions";
 import { detectCategory, type DetectCategoryResult } from "@/lib/analysis/fundCategoriser";
@@ -171,6 +173,8 @@ export default function ImportClient({
   const [etfsOpen, setEtfsOpen] = useState(false);
   const [sellsOpen, setSellsOpen] = useState(false);
   const [duplicates, setDuplicates] = useState<DuplicateInfo[]>([]);
+  const [conflicts, setConflicts] = useState<SchemeConflict[]>([]);
+  const [unresolvedFunds, setUnresolvedFunds] = useState<UnresolvedFund[]>([]);
   const [duplicateAction, setDuplicateAction] = useState<DuplicateAction>("skip");
   const [importHistory, setImportHistory] = useState<MFCASImport[]>(initialImportHistory);
   const [deletingImportId, setDeletingImportId] = useState<string | null>(null);
@@ -323,6 +327,8 @@ export default function ImportClient({
     setCancelledOrders([]);
     setParseErrorRows([]);
     setDuplicates([]);
+    setConflicts([]);
+    setUnresolvedFunds([]);
     setParseError(null);
     setImportSuccess(null);
     setImportInfo(null);
@@ -383,6 +389,9 @@ export default function ImportClient({
       sell_transactions: results.flatMap((r) => r.sell_transactions),
       pending_orders: Array.from(pendingMap.values()).sort((a, b) => a.trade_date.localeCompare(b.trade_date)),
       cancelled_orders: results.flatMap((r) => r.cancelled_orders ?? []),
+      unresolved_funds: Array.from(
+        new Map(results.flatMap((r) => r.unresolved_funds ?? []).map((u) => [u.isin, u])).values()
+      ),
       total_invested: funds.reduce((s, f) => s + f.total_invested, 0),
       owner_split: {
         praveen: funds.filter((f) => f.owner === "praveen").reduce((s, f) => s + f.total_invested, 0),
@@ -407,6 +416,8 @@ export default function ImportClient({
     setCancelledOrders([]);
     setParseErrorRows([]);
     setDuplicates([]);
+    setConflicts([]);
+    setUnresolvedFunds([]);
     setShowSipStep(false);
     setSipCandidates([]);
     setSipSelected({});
@@ -442,8 +453,9 @@ export default function ImportClient({
       setPendingOrders(merged.pending_orders);
       setCancelledOrders(merged.cancelled_orders);
       setParseErrorRows(merged.errors);
+      setUnresolvedFunds(merged.unresolved_funds);
 
-      if (merged.funds.length > 0) {
+      if (merged.funds.length > 0 || merged.pending_orders.length > 0) {
         const dupRes = await fetch("/api/mf/import/coin/confirm", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -457,12 +469,18 @@ export default function ImportClient({
               category: f.category,
               amc: f.amc,
               lots: f.lots,
+              fully_exited: f.fully_exited,
             })),
+            sells: merged.sell_transactions,
+            pending_orders: merged.pending_orders,
           }),
         });
         if (dupRes.ok) {
           const dupJson = await dupRes.json();
           setDuplicates(Array.isArray(dupJson.duplicates) ? dupJson.duplicates : []);
+          setConflicts(Array.isArray(dupJson.conflicts) ? dupJson.conflicts : []);
+        } else {
+          setParseError("Couldn't compare this file with your saved funds. Parse it again before importing.");
         }
       }
     } catch (err) {
@@ -574,13 +592,16 @@ export default function ImportClient({
     return Array.from(rows.values());
   })();
 
-  const selectedFunds = previewFunds.filter((f) => f.selected);
+  // Already saved under a different scheme code — can't be imported.
+  const isBlocked = (f: { isin: string; owner: Owner }) =>
+    conflicts.some((c) => c.isin === f.isin && c.owner === f.owner);
+  const selectedFunds = previewFunds.filter((f) => f.selected && !isBlocked(f));
   const sortedImportHistory = [...importHistory].sort((a, b) => b.imported_at.localeCompare(a.imported_at));
   const sharedUploadIds = sameUploadIds(importHistory);
   // Pending orders follow their fund's checkbox when the fund is in the
   // preview; a fund with only PROCESSING rows has no checkbox and is kept.
   const selectedPending = pendingOrders.filter(
-    (p) => !previewFunds.some((f) => f.isin === p.isin && f.owner === p.owner && !f.selected)
+    (p) => !isBlocked(p) && !previewFunds.some((f) => f.isin === p.isin && f.owner === p.owner && !f.selected)
   );
   const pendingTotal = selectedPending.reduce((sum, p) => sum + p.amount, 0);
   const canConfirm = selectedFunds.length > 0 || selectedPending.length > 0 || cancelledOrders.length > 0;
@@ -629,7 +650,7 @@ export default function ImportClient({
             sell_txn_count: f.sell_txn_count ?? 0,
             sell_units_excess: f.sell_units_excess ?? 0,
           })),
-          sells: sellTransactions,
+          sells: sellTransactions.filter((s) => !isBlocked(s)),
           pending_orders: selectedPending,
           cancelled_orders: cancelledOrders,
         }),
@@ -1609,6 +1630,46 @@ export default function ImportClient({
               </p>
             )}
 
+            {conflicts.length > 0 && (
+              <div role="alert" className="mt-4 rounded-lg border border-red-300 bg-red-50 p-3">
+                <p className="text-sm font-semibold text-red-800">
+                  ⛔ {conflicts.length} fund{conflicts.length === 1 ? "" : "s"} blocked — already saved under a different
+                  scheme code
+                </p>
+                <ul className="mt-1.5 space-y-0.5 text-xs text-red-700">
+                  {conflicts.map((c) => (
+                    <li key={`${c.owner}-${c.isin}-${c.scheme_code}`}>
+                      • {c.scheme_name} ({c.owner === "praveen" ? "Praveen" : "Geetha"}) — saved as{" "}
+                      <strong>{c.saved_codes.join(", ")}</strong>, this CSV&apos;s ISIN {c.isin} is{" "}
+                      <strong>{c.scheme_code ?? "not verified"}</strong>
+                    </li>
+                  ))}
+                </ul>
+                <p className="mt-2 text-xs text-red-700">
+                  Importing would split the holding. Its purchases, sales and processing orders are left out until the
+                  saved records are corrected; then parse this file again. Other funds can be imported now.
+                </p>
+              </div>
+            )}
+
+            {unresolvedFunds.length > 0 && (
+              <div role="alert" className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3">
+                <p className="text-sm font-semibold text-amber-800">
+                  ⚠️ {unresolvedFunds.length} fund{unresolvedFunds.length === 1 ? "" : "s"} without a verified scheme code
+                </p>
+                <ul className="mt-1.5 space-y-0.5 text-xs text-amber-700">
+                  {unresolvedFunds.map((u) => (
+                    <li key={u.isin}>
+                      • {u.scheme_name} ({u.isin}) — {u.reason}
+                    </li>
+                  ))}
+                </ul>
+                <p className="mt-2 text-xs text-amber-700">
+                  New ones are saved without a live NAV. You can deselect them and import later instead.
+                </p>
+              </div>
+            )}
+
             {duplicates.length > 0 && (
               <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3">
                 <p className="text-sm font-semibold text-amber-800">
@@ -1673,13 +1734,15 @@ export default function ImportClient({
                       <tr
                         key={f.key}
                         className={`border-b border-slate-100 last:border-0 ${
-                          isDuplicateFund(f) ? "bg-amber-50" : ""
+                          isBlocked(f) ? "bg-red-50" : isDuplicateFund(f) ? "bg-amber-50" : ""
                         }`}
                       >
                         <td className="px-3 py-2">
                           <input
                             type="checkbox"
-                            checked={f.selected}
+                            checked={f.selected && !isBlocked(f)}
+                            disabled={isBlocked(f)}
+                            title={isBlocked(f) ? "Blocked: saved under a different scheme code" : undefined}
                             onChange={(e) => updateFund(f.key, { selected: e.target.checked })}
                           />
                         </td>
@@ -1697,7 +1760,7 @@ export default function ImportClient({
                             )}
                           </div>
                           {!f.scheme_code && (
-                            <p className="mt-0.5 text-xs text-slate-400">Scheme code not matched</p>
+                            <p className="mt-0.5 text-xs text-amber-700">Scheme code not verified</p>
                           )}
                         </td>
                         <td className="px-3 py-2">
@@ -1818,14 +1881,19 @@ export default function ImportClient({
                     </thead>
                     <tbody>
                       {foundLumpsums.map(({ key, fund, lot }) => (
-                        <tr key={key} className={`border-t border-slate-100 ${fund.selected ? "" : "opacity-50"}`}>
+                        <tr
+                          key={key}
+                          className={`border-t border-slate-100 ${fund.selected && !isBlocked(fund) ? "" : "opacity-50"}`}
+                        >
                           <td className="whitespace-nowrap px-3 py-1.5 text-slate-600">{lot.trade_date}</td>
                           <td className="px-3 py-1.5 text-slate-700">
                             {fund.scheme_name}
                             {fund.adjusted_for_sell && (
                               <span className="text-slate-400"> (balance left after sells)</span>
                             )}
-                            {!fund.selected && " (fund deselected — not imported)"}
+                            {isBlocked(fund)
+                              ? " (fund blocked — not imported)"
+                              : !fund.selected && " (fund deselected — not imported)"}
                           </td>
                           <td className="px-3 py-1.5 text-slate-600">
                             {fund.owner === "praveen" ? "Praveen" : "Geetha"}
@@ -1955,7 +2023,7 @@ export default function ImportClient({
                             </td>
                             <td className="px-3 py-1.5 text-slate-500">
                               {o.remarks || "—"}
-                              {!included && " (fund deselected — not saved)"}
+                              {!included && (isBlocked(o) ? " (fund blocked — not saved)" : " (fund deselected — not saved)")}
                             </td>
                           </tr>
                         );
