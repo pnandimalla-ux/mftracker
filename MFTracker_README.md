@@ -1,7 +1,7 @@
 # MFTracker
 
 **Family Mutual Fund Analysis Platform**
-Praveen Viswanath Nandimalla · Accounts: YE7266 (Praveen) · WKT509 (Geetha)
+Praveen Viswanath Nandimalla · Accounts: YE7266 (Praveen) · EKT509 (Geetha)
 *Last updated: 2026-09-02*
 
 ---
@@ -236,10 +236,10 @@ Set in Vercel → Settings → Environment Variables AND in local `.env.local`.
 ### Zerodha Coin CSV (holdings import)
 - Export from coin.zerodha.com → Orders → Order History → Download CSV
 - Contains: client_id, isin, scheme_name, trade_date, amount, units, nav, status, tag
-- `tag = 'coiniossip'` → SIP order; `tag = 'coinios'` → manual iOS purchase
+- SIP vs lumpsum comes from `tag` + `settlement_id` — see [Zerodha Coin Import Format](#zerodha-coin-import-format)
 - Only import rows where `status = 'COMPLETE'` and `units > 0`
 - ETFs excluded automatically by scheme_name keyword filter
-- Owner auto-detected: `YE7266 = praveen`, `WKT509 = geetha`
+- Owner auto-detected: `YE7266 = praveen`, `EKT509 = geetha`
 
 ### AMFI monthly disclosure (stock holdings — planned)
 - Published by 10th of each month at amfiindia.com
@@ -424,9 +424,17 @@ exchange_order_id, remarks, tag
 **Parsing rules:**
 - Import only: `status = 'COMPLETE'` AND `units > 0` AND `transaction_mode = 'BUY'`
 - Skip: `REJECTED`, `CANCELLED` orders
-- Tag parsing: `coiniossip` = SIP, `coinios` = manual iOS, empty = web
+- SIP vs lumpsum (`buyLotType` in `src/lib/parsers/coinCsvParser.ts`) — first match wins, for COMPLETE, PROCESSING and CANCELLED BUY rows:
+  1. tag contains `coiniossip` → SIP (set up in the iOS app)
+  2. tag starts with `{`, e.g. `{"tag": ["coinweb"]}` → lumpsum
+  3. tag is plain `coinios` → lumpsum
+  4. first 4 characters of `settlement_id` = the trade date's calendar year (e.g. `2026161` in 2026) → lumpsum
+  5. anything else, including plain `coinweb` and a blank tag → SIP (set up on Coin web)
+- `ordered_at` is never used to classify. The raw `tag` and `ordered_at` are saved as `order_tag` / `ordered_at` on `mf_holdings` and `mf_transactions` (migration_011)
+- A PROCESSING row has no settlement ID yet, so an untagged lumpsum shows as a SIP until it settles
+- SIP schedules are detected separately per source (tag), so web and app SIPs in one fund aren't merged into a false weekly / bi-weekly SIP
 - Date format: `D/M/YYYY` or `DD/MM/YYYY` (inconsistent — handle both)
-- Owner: `YE7266 = praveen`, `WKT509 = geetha`
+- Owner: `YE7266 = praveen`, `EKT509 = geetha`
 - ETF filter: exclude scheme_name containing ETF, BeES, NASDAQ, Nifty Metal, Gold, Silver, T.I.G.E.R, INDEX
 
 ---

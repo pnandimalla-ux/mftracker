@@ -2,6 +2,7 @@
 // framework. Run with `npm run test:sip`.
 import {
   detectActiveSips,
+  earliestSipStart,
   withCancelledSips,
   withPendingSips,
   type DetectedSip,
@@ -164,6 +165,57 @@ checkWithPending("Only a pending SIP on the 31st", [], ["10-31"], [{ frequency: 
   const ok3 = onlyRejected.length === 0;
   if (!ok3) failures++;
   console.log(`${ok3 ? "PASS" : "FAIL"}  Fund with only a rejected SIP: ${onlyRejected.length} candidate(s) (want 0)`);
+}
+
+// Web and app SIPs in one fund are detected separately.
+function checkSources(name: string, lots: [string, string?][], expected: [SIPFrequency, number?][]) {
+  const f = fund(name, lots.map(([d]) => [d] as [string]));
+  f.lots.forEach((l, i) => (l.sip_source = lots[i][1]));
+  const got = detectActiveSips([f]).sort((a, b) => a.sip_date - b.sip_date);
+  const ok =
+    got.length === expected.length &&
+    expected.every(([freq, day], i) => got[i].frequency === freq && (day === undefined || got[i].sip_date === day)) &&
+    new Set(got.map((g) => g.key)).size === got.length;
+  if (!ok) failures++;
+  console.log(`${ok ? "PASS" : "FAIL"}  ${name}: [${got.map((g) => `${g.frequency}@${g.sip_date}`).join(", ")}] keys: ${got.map((g) => g.key).join(" | ")}`);
+}
+
+checkSources("Web 2+17 Dec, app 9 Dec", [["12-02", "coinweb"], ["12-09", "coiniossip"], ["12-17", "coinweb"]],
+  [["monthly", 2], ["monthly", 9], ["monthly", 17]]);
+checkSources("Web 2+17 Dec, app 25 Dec", [["12-02", "coinweb"], ["12-17", "coinweb"], ["12-25", "coiniossip"]],
+  [["monthly", 2], ["monthly", 17], ["monthly", 25]]);
+checkSources("App weekly 7/14/21/28 Dec",
+  [["12-07", "coiniossip"], ["12-14", "coiniossip"], ["12-21", "coiniossip"], ["12-28", "coiniossip"]], [["weekly"]]);
+checkSources("Web and app SIP on the same day", [["12-02", "coinweb"], ["12-02", "coiniossip"]], [["monthly", 2], ["monthly", 2]]);
+checkSources("No source on any lot = one group", [["12-07"], ["12-14"], ["12-21"], ["12-28"]], [["weekly"]]);
+
+// Pending and cancelled orders join their own source's group.
+{
+  const order = (day: string, sip_source: string) => ({
+    isin: "INF000SRC", scheme_name: "Src", scheme_code: null, owner: "geetha" as const, category: "Equity",
+    amount: 10000, trade_date: `2026-${day}`, lot_type: "sip", sip_source,
+  });
+  const base = { ...fund("Src", [["10-08"], ["12-08"]]), isin: "INF000SRC" };
+  base.lots.forEach((l) => (l.sip_source = "coinweb"));
+  const got = detectActiveSips(
+    withCancelledSips(withPendingSips([base], [order("12-16", "coiniossip")]), [order("11-08", "coinweb")])
+  ).sort((a, b) => a.sip_date - b.sip_date);
+  const ok = got.length === 2 && got.every((g) => g.frequency === "monthly") && got[0].sip_date === 8 && got[1].sip_date === 16;
+  if (!ok) failures++;
+  console.log(`${ok ? "PASS" : "FAIL"}  Pending app + cancelled web carry their source: [${got.map((g) => `${g.frequency}@${g.sip_date}`).join(", ")}]`);
+}
+
+// Start date of a new monthly schedule.
+{
+  const cases: [string, string, string][] = [
+    ["earliest saved lot near the day", earliestSipStart(2, "2026-12-02", ["2026-09-17", "2026-10-05", "2026-09-04", "2026-11-02"]), "2026-09-04"],
+    ["no saved lot near the day", earliestSipStart(2, "2026-12-02", ["2026-09-17"]), "2026-12-02"],
+    ["later saved lots change nothing", earliestSipStart(2, "2026-09-02", ["2026-10-02"]), "2026-09-02"],
+  ];
+  for (const [name, got, want] of cases) {
+    if (got !== want) failures++;
+    console.log(`${got === want ? "PASS" : "FAIL"}  Start date, ${name}: ${got}`);
+  }
 }
 
 if (failures > 0) {

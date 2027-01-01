@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import type { Owner, SIPFrequency } from "@/types/mf";
-import { dayDistance, SIP_DAY_TOLERANCE } from "@/lib/sipDetection";
+import { dayDistance, earliestSipStart, SIP_DAY_TOLERANCE } from "@/lib/sipDetection";
 
 interface BulkSipInput {
   scheme_name: string;
@@ -20,10 +20,13 @@ export const maxDuration = 60;
 
 const VALID_FREQUENCIES: SIPFrequency[] = ["weekly", "bi-weekly", "monthly", "quarterly"];
 
-interface ExistingSchedule {
+interface FundRef {
   owner: string;
   scheme_code: string | null;
   scheme_name: string;
+}
+
+interface ExistingSchedule extends FundRef {
   sip_date: number;
   frequency: SIPFrequency;
 }
@@ -34,7 +37,7 @@ const isPeriodic = (f: SIPFrequency) => f === "weekly" || f === "bi-weekly";
 // Same owner and same fund — matching real scheme codes, or the same name
 // (case-insensitive). Comparing on name too means a schedule saved without a
 // code (fund unresolved at import) still collides with one saved with it.
-function isSameFund(a: ExistingSchedule, b: ExistingSchedule): boolean {
+function isSameFund(a: FundRef, b: FundRef): boolean {
   if (a.owner !== b.owner) return false;
   const ac = realCode(a.scheme_code);
   const bc = realCode(b.scheme_code);
@@ -48,6 +51,36 @@ function isDuplicateSchedule(existing: ExistingSchedule, item: ExistingSchedule)
     return isPeriodic(existing.frequency) && isPeriodic(item.frequency);
   }
   return dayDistance(existing.sip_date, item.sip_date) <= SIP_DAY_TOLERANCE;
+}
+
+const PAGE_SIZE = 1000;
+
+// Every saved SIP lot for the user (PostgREST caps a single read at 1000).
+async function loadSavedSipLots(
+  supabase: ReturnType<typeof createClient>,
+  userId: string
+): Promise<{ lots: (FundRef & { date: string })[]; error: string | null }> {
+  const lots: (FundRef & { date: string })[] = [];
+  for (let from = 0; ; from += PAGE_SIZE) {
+    const { data, error } = await supabase
+      .from("mf_holdings")
+      .select("owner, scheme_code, scheme_name, as_on_date")
+      .eq("user_id", userId)
+      .eq("lot_type", "sip")
+      .order("as_on_date", { ascending: true })
+      .order("id", { ascending: true })
+      .range(from, from + PAGE_SIZE - 1);
+    if (error) return { lots: [], error: error.message };
+    for (const row of data ?? []) {
+      lots.push({
+        owner: row.owner,
+        scheme_code: row.scheme_code ?? null,
+        scheme_name: row.scheme_name ?? "",
+        date: String(row.as_on_date).slice(0, 10),
+      });
+    }
+    if ((data ?? []).length < PAGE_SIZE) return { lots, error: null };
+  }
 }
 
 export async function POST(request: Request) {
@@ -127,6 +160,13 @@ export async function POST(request: Request) {
         frequency: row.frequency as SIPFrequency,
       }));
 
+    // A monthly SIP usually started before this CSV's date range, so its
+    // schedule starts at the earliest matching lot already saved.
+    const { lots: savedSipLots, error: lotsError } = await loadSavedSipLots(supabase, user.id);
+    if (lotsError) {
+      return NextResponse.json({ error: lotsError }, { status: 500 });
+    }
+
     const rowsToInsert: Record<string, unknown>[] = [];
     const skippedItems: { scheme_name: string; owner: Owner; sip_date: number }[] = [];
 
@@ -145,7 +185,14 @@ export async function POST(request: Request) {
         amount: item.amount,
         sip_date: item.sip_date,
         frequency: item.frequency,
-        start_date: item.start_date,
+        start_date:
+          item.frequency === "monthly"
+            ? earliestSipStart(
+                item.sip_date,
+                item.start_date,
+                savedSipLots.filter((l) => isSameFund(l, item)).map((l) => l.date)
+              )
+            : item.start_date,
         is_active: true,
         notify_email: true,
         notify_sms: false,

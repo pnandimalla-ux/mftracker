@@ -594,6 +594,17 @@ export default function ImportClient({
     geetha: previewFunds.filter((f) => f.owner === "geetha").reduce((s, f) => s + f.total_invested, 0),
   };
 
+  // SIP / lumpsum split of the lots found, so a misread order is visible
+  // before importing. Follows the per-lot SIP / Lumpsum toggle.
+  const foundLots = previewFunds
+    .filter((f) => !f.fully_exited)
+    .flatMap((f) => f.lots.map((lot, i) => ({ key: `${f.key}-${i}`, fund: f, lot })));
+  const foundSips = foundLots.filter(({ lot }) => lot.lot_type === "sip");
+  const foundLumpsums = foundLots
+    .filter(({ lot }) => lot.lot_type !== "sip")
+    .sort((a, b) => a.lot.trade_date.localeCompare(b.lot.trade_date));
+  const sumLots = (lots: typeof foundLots) => lots.reduce((sum, { lot }) => sum + lot.amount, 0);
+
   const handleConfirmImport = async () => {
     if (!canConfirm) return;
     setConfirming(true);
@@ -1586,6 +1597,17 @@ export default function ImportClient({
               Praveen: {formatMoney(foundOwnerSplit.praveen)} · Geetha: {formatMoney(foundOwnerSplit.geetha)}
               {excludedEtfs.length > 0 && ` · Excluded ${excludedEtfs.length} ETF${excludedEtfs.length === 1 ? "" : "s"}`}
             </p>
+            {foundLots.length > 0 && (
+              <p className="mt-1 text-sm text-slate-500">
+                <span className="font-medium text-blue-700">
+                  SIP: {foundSips.length} · {formatMoney(sumLots(foundSips))}
+                </span>
+                {" · "}
+                <span className="font-medium text-violet-700">
+                  Lumpsum: {foundLumpsums.length} · {formatMoney(sumLots(foundLumpsums))}
+                </span>
+              </p>
+            )}
 
             {duplicates.length > 0 && (
               <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3">
@@ -1773,6 +1795,53 @@ export default function ImportClient({
                 </tbody>
               </table>
             </div>
+
+            {foundLumpsums.length > 0 && (
+              <div className="mt-4 rounded-lg border border-violet-200">
+                <p className="px-3 pt-2.5 text-sm font-medium text-slate-700">
+                  Lumpsum orders — {foundLumpsums.length} · {formatMoney(sumLots(foundLumpsums))}
+                </p>
+                <p className="px-3 pb-2 text-xs text-slate-500">
+                  Everything else is a SIP. If one is wrong, use Show lots above to change its type.
+                </p>
+                <div className="max-h-72 overflow-auto border-t border-violet-100">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="text-slate-500">
+                        <th className="px-3 py-1.5 font-medium">Date</th>
+                        <th className="px-3 py-1.5 font-medium">Fund</th>
+                        <th className="px-3 py-1.5 font-medium">Owner</th>
+                        <th className="px-3 py-1.5 font-medium">Amount</th>
+                        <th className="px-3 py-1.5 font-medium">Coin tag</th>
+                        <th className="px-3 py-1.5 font-medium">Settlement ID</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {foundLumpsums.map(({ key, fund, lot }) => (
+                        <tr key={key} className={`border-t border-slate-100 ${fund.selected ? "" : "opacity-50"}`}>
+                          <td className="whitespace-nowrap px-3 py-1.5 text-slate-600">{lot.trade_date}</td>
+                          <td className="px-3 py-1.5 text-slate-700">
+                            {fund.scheme_name}
+                            {fund.adjusted_for_sell && (
+                              <span className="text-slate-400"> (balance left after sells)</span>
+                            )}
+                            {!fund.selected && " (fund deselected — not imported)"}
+                          </td>
+                          <td className="px-3 py-1.5 text-slate-600">
+                            {fund.owner === "praveen" ? "Praveen" : "Geetha"}
+                          </td>
+                          <td className="whitespace-nowrap px-3 py-1.5 tabular-nums text-slate-700">
+                            {formatMoney(lot.amount)}
+                          </td>
+                          <td className="px-3 py-1.5 text-slate-500">{lot.order_tag ?? "—"}</td>
+                          <td className="px-3 py-1.5 text-slate-500">{lot.settlement_id || "—"}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
 
             {parseErrorRows.length > 0 && (
               <p className="mt-3 text-xs text-slate-400">

@@ -18,6 +18,8 @@ export interface MFHolding {
   import_id: string | null;
   mf_api_category: string | null;
   peer_group: string | null;
+  order_tag?: string | null;
+  ordered_at?: string | null;
   created_at: string;
 }
 

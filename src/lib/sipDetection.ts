@@ -9,6 +9,9 @@ export interface SipDetectionLot {
   // A SIP instalment that was due but REJECTED / CANCELLED: it shows the
   // schedule's day and cadence, but its amount never becomes the schedule's.
   evidence_only?: boolean;
+  // Where the order was placed (Coin tag). A fund's web and app SIPs are
+  // separate schedules, so each source is detected on its own.
+  sip_source?: string;
 }
 
 export interface SipDetectionFund {
@@ -41,6 +44,14 @@ export const SIP_DAY_TOLERANCE = 3;
 export function dayDistance(a: number, b: number): number {
   const d = Math.abs(a - b);
   return Math.min(d, 31 - d);
+}
+
+// Start date for a new monthly schedule: the earliest of the fund's saved SIP
+// lots that fall on this schedule's day, when that's before `startDate`.
+export function earliestSipStart(sipDate: number, startDate: string, savedLotDates: string[]): string {
+  return savedLotDates
+    .filter((d) => dayDistance(Number(d.split("-")[2]), sipDate) <= SIP_DAY_TOLERANCE)
+    .reduce((min, d) => (d < min ? d : min), startDate);
 }
 
 // Parses a "yyyy-mm-dd" string as a local date — never `new Date(iso)`,
@@ -121,64 +132,76 @@ function clusterDrifts(clusterAsc: SipDetectionLot[]): boolean {
 // several monthly SIPs on different dates (e.g. the 1st and the 16th) — each
 // day-of-month cluster becomes its own schedule. Only a genuinely sub-monthly
 // cadence (lots spread across the month, median gap <= 20 days) collapses
-// into a single weekly / bi-weekly schedule.
+// into a single weekly / bi-weekly schedule. Lots are first split by
+// sip_source, so a web SIP and an app SIP never add up to a false weekly or
+// bi-weekly cadence; lots with no source form one group.
 export function detectActiveSips(funds: SipDetectionFund[]): DetectedSip[] {
   const results: DetectedSip[] = [];
   for (const fund of funds) {
-    const sorted = fund.lots
-      .filter((l) => l.lot_type === "sip")
-      .filter((l) => {
-        const d = dayOf(l.trade_date);
-        return Number.isInteger(d) && d >= 1 && d <= 31;
-      })
-      .sort((a, b) => a.trade_date.localeCompare(b.trade_date));
+    const bySource = new Map<string, SipDetectionLot[]>();
+    for (const l of fund.lots) {
+      const d = dayOf(l.trade_date);
+      if (l.lot_type !== "sip" || !Number.isInteger(d) || d < 1 || d > 31) continue;
+      const source = l.sip_source ?? "";
+      bySource.set(source, [...(bySource.get(source) ?? []), l]);
+    }
     // Rejected / cancelled instalments alone never make a schedule.
-    if (!sorted.some((l) => !l.evidence_only)) continue;
-    const lastReal = (lots: SipDetectionLot[]) => [...lots].reverse().find((l) => !l.evidence_only);
-
-    const base = {
-      scheme_name: fund.scheme_name,
-      scheme_code: fund.scheme_code,
-      owner: fund.owner,
-      category: fund.category,
-    };
-
-    const clusters = clusterByDay(sorted);
-    const overallGap = sorted.length >= 2 ? medianGapDays(sorted.map((l) => l.trade_date)) : Infinity;
-    const subMonthly =
-      overallGap <= 20 &&
-      (clusters.length >= 3 || (sorted.length >= 4 && clusters.some(clusterDrifts)));
-
-    if (subMonthly) {
-      const mostRecent = sorted[sorted.length - 1];
-      results.push({
-        ...base,
-        key: fund.key,
-        amount: (lastReal(sorted) ?? mostRecent).amount,
-        sip_date: dayOf(mostRecent.trade_date),
-        frequency: overallGap <= 10 ? "weekly" : "bi-weekly",
-        start_date: sorted[0].trade_date,
-      });
-      continue;
+    const sources = Array.from(bySource.entries()).filter(([, lots]) => lots.some((l) => !l.evidence_only));
+    for (const [source, lots] of sources) {
+      const key = sources.length === 1 ? fund.key : `${fund.key}::${source || "unknown"}`;
+      results.push(...detectSourceSips(fund, key, lots));
     }
+  }
+  return results;
+}
 
-    for (const cluster of clusters) {
-      const realLot = lastReal(cluster);
-      if (!realLot) continue;
-      const day = modeDay(cluster);
-      let frequency: SIPFrequency = "monthly";
-      if (cluster.length >= 2 && medianGapDays(cluster.map((l) => l.trade_date)) > 50) {
-        frequency = "quarterly";
-      }
-      results.push({
-        ...base,
-        key: clusters.length === 1 ? fund.key : `${fund.key}::day${day}`,
-        amount: realLot.amount,
-        sip_date: day,
-        frequency,
-        start_date: cluster[0].trade_date,
-      });
+function detectSourceSips(fund: SipDetectionFund, key: string, lots: SipDetectionLot[]): DetectedSip[] {
+  const results: DetectedSip[] = [];
+  const sorted = [...lots].sort((a, b) => a.trade_date.localeCompare(b.trade_date));
+  const lastReal = (lots: SipDetectionLot[]) => [...lots].reverse().find((l) => !l.evidence_only);
+
+  const base = {
+    scheme_name: fund.scheme_name,
+    scheme_code: fund.scheme_code,
+    owner: fund.owner,
+    category: fund.category,
+  };
+
+  const clusters = clusterByDay(sorted);
+  const overallGap = sorted.length >= 2 ? medianGapDays(sorted.map((l) => l.trade_date)) : Infinity;
+  const subMonthly =
+    overallGap <= 20 &&
+    (clusters.length >= 3 || (sorted.length >= 4 && clusters.some(clusterDrifts)));
+
+  if (subMonthly) {
+    const mostRecent = sorted[sorted.length - 1];
+    results.push({
+      ...base,
+      key,
+      amount: (lastReal(sorted) ?? mostRecent).amount,
+      sip_date: dayOf(mostRecent.trade_date),
+      frequency: overallGap <= 10 ? "weekly" : "bi-weekly",
+      start_date: sorted[0].trade_date,
+    });
+    return results;
+  }
+
+  for (const cluster of clusters) {
+    const realLot = lastReal(cluster);
+    if (!realLot) continue;
+    const day = modeDay(cluster);
+    let frequency: SIPFrequency = "monthly";
+    if (cluster.length >= 2 && medianGapDays(cluster.map((l) => l.trade_date)) > 50) {
+      frequency = "quarterly";
     }
+    results.push({
+      ...base,
+      key: clusters.length === 1 ? key : `${key}::day${day}`,
+      amount: realLot.amount,
+      sip_date: day,
+      frequency,
+      start_date: cluster[0].trade_date,
+    });
   }
   return results;
 }
@@ -194,6 +217,7 @@ export interface PendingSipInput {
   amount: number;
   trade_date: string;
   lot_type: string;
+  sip_source?: string;
 }
 
 // Folds pending SIP orders into the funds' lots (matched by isin + owner).
@@ -203,7 +227,12 @@ export function withPendingSips(funds: SipDetectionFund[], pending: PendingSipIn
   const out = funds.map((f) => ({ ...f, lots: [...f.lots] }));
   for (const p of pending) {
     if (p.lot_type !== "sip") continue;
-    const lot: SipDetectionLot = { trade_date: p.trade_date, amount: p.amount, lot_type: "sip" };
+    const lot: SipDetectionLot = {
+      trade_date: p.trade_date,
+      amount: p.amount,
+      lot_type: "sip",
+      sip_source: p.sip_source,
+    };
     const fund = out.find((f) => f.owner === p.owner && !!f.isin && f.isin === p.isin);
     if (fund) {
       fund.lots.push(lot);
@@ -229,6 +258,7 @@ export interface CancelledSipInput {
   amount: number;
   trade_date: string;
   lot_type: string;
+  sip_source?: string;
 }
 
 // Adds rejected / cancelled SIP instalments to their fund's lots as
@@ -241,7 +271,13 @@ export function withCancelledSips(funds: SipDetectionFund[], cancelled: Cancelle
     if (c.lot_type !== "sip") continue;
     const fund = out.find((f) => f.owner === c.owner && !!f.isin && f.isin === c.isin);
     if (!fund) continue;
-    fund.lots.push({ trade_date: c.trade_date, amount: c.amount, lot_type: "sip", evidence_only: true });
+    fund.lots.push({
+      trade_date: c.trade_date,
+      amount: c.amount,
+      lot_type: "sip",
+      evidence_only: true,
+      sip_source: c.sip_source,
+    });
   }
   return out;
 }

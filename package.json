@@ -12,7 +12,8 @@
     "test:xirr": "npx ts-node scripts/check-xirr.ts",
     "recategorise": "npx ts-node -r tsconfig-paths/register scripts/recategorise-holdings.ts",
     "test:sip": "npx ts-node -r tsconfig-paths/register scripts/check-sip-detection.ts",
-    "test:pending": "npx ts-node -r tsconfig-paths/register scripts/check-coin-pending.ts"
+    "test:pending": "npx ts-node -r tsconfig-paths/register scripts/check-coin-pending.ts",
+    "test:classify": "npx ts-node -r tsconfig-paths/register scripts/check-lot-classification.ts"
   },
   "dependencies": {
     "@google/genai": "^2.21.0",

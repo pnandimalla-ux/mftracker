@@ -2,6 +2,7 @@
 // Run with `npm run test:pending`. mfapi.in is stubbed out so this runs
 // offline and deterministically (scheme_code resolves to null).
 import { parseCoinCsv } from "@/lib/parsers/coinCsvParser";
+import { findNewPending, findSettledPending, type PendingRowLike } from "@/lib/pendingMatch";
 
 globalThis.fetch = (async () =>
   new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } })) as typeof fetch;
@@ -47,6 +48,24 @@ function assert(name: string, ok: boolean, detail = "") {
   assert("T.I.G.E.R. total_invested is ₹20,000", fund?.total_invested === 20000, `got ${fund?.total_invested}`);
   assert("overall total_invested is ₹20,000", result.total_invested === 20000, `got ${result.total_invested}`);
   assert("geetha owner_split is ₹20,000", result.owner_split.geetha === 20000);
+
+  // A blank-tag lumpsum is saved as a pending SIP, then settles as a lumpsum.
+  const order = (lot_type: string, trade_date = "2026-12-10"): PendingRowLike => ({
+    owner: "geetha", scheme_code: "100", isin: "INF000TEST", amount: 10000, trade_date, lot_type,
+  });
+  const pendingSip = order("sip");
+  const settledIds = (...args: Parameters<typeof findSettledPending<PendingRowLike>>) => findSettledPending(...args).length;
+  assert("pending sip clears on a same-type lot", settledIds([pendingSip], [], [order("sip", "2026-12-11")], []) === 1);
+  assert("pending sip clears when it settles as lumpsum", settledIds([pendingSip], [], [order("lumpsum")], []) === 1);
+  assert("not cleared by other type while still PROCESSING", settledIds([pendingSip], [pendingSip], [order("lumpsum", "2026-12-09")], []) === 0);
+  assert("not cleared by an older saved lot of the other type", settledIds([pendingSip], [], [], [order("lumpsum", "2026-12-09")]) === 0);
+  {
+    const both = [pendingSip, order("lumpsum")];
+    const cleared = findSettledPending(both, [], [order("lumpsum")], []);
+    assert("one lumpsum lot clears only the lumpsum order", cleared.length === 1 && cleared[0].lot_type === "lumpsum");
+  }
+  assert("order saved as the other type isn't saved twice", findNewPending([pendingSip], [order("lumpsum")], []).length === 0);
+  assert("a real SIP + lumpsum pair is saved as two", findNewPending([pendingSip, order("lumpsum")], [], []).length === 2);
 
   if (failures > 0) {
     console.error(`\n${failures} check(s) failed`);

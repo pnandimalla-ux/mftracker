@@ -20,6 +20,9 @@ create table if not exists mf_holdings (
   as_on_date date not null default current_date,
   created_at timestamptz default now()
 );
+-- Added in migration_011_order_source.sql: Coin's raw tag and order time.
+alter table mf_holdings add column if not exists order_tag text;
+alter table mf_holdings add column if not exists ordered_at text;
 alter table mf_holdings enable row level security;
 drop policy if exists "Users see own holdings" on mf_holdings;
 create policy "Users see own holdings" on mf_holdings for all using (auth.uid() = user_id);
@@ -231,6 +234,9 @@ create table if not exists mf_transactions (
   settlement_id text,
   created_at timestamptz default now()
 );
+-- Added in migration_011_order_source.sql: Coin's raw tag and order time.
+alter table mf_transactions add column if not exists order_tag text;
+alter table mf_transactions add column if not exists ordered_at text;
 alter table mf_transactions enable row level security;
 drop policy if exists "Users see own transactions" on mf_transactions;
 create policy "Users see own transactions" on mf_transactions for all using (auth.uid() = user_id);

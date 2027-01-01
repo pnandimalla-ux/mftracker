@@ -6,6 +6,7 @@ import { syncNewFund } from "@/lib/peers/tier3Sync";
 import { isRealSchemeCode } from "@/lib/peers/peerSync";
 import { derivePeerGroup } from "@/lib/peers/peerGroup";
 import { CATEGORY_OPTIONS } from "@/lib/categoryOptions";
+import { findNewPending, findSettledPending, PENDING_MATCH_DAYS, type SettleEvidence } from "@/lib/pendingMatch";
 
 export const maxDuration = 60;
 
@@ -19,6 +20,8 @@ interface ConfirmLot {
   nav: number;
   lot_type?: "sip" | "lumpsum" | "sell";
   settlement_id?: string;
+  order_tag?: string | null;
+  ordered_at?: string | null;
 }
 
 interface ConfirmFund {
@@ -67,28 +70,7 @@ interface CancelledOrderInput {
   lot_type: "sip" | "lumpsum";
 }
 
-// Something that proves an order is no longer pending: a COMPLETE lot (in
-// this CSV or already in mf_holdings) or a FAILED / CANCELLED order.
-interface SettleEvidence {
-  owner: Owner;
-  scheme_code: string | null;
-  isin: string | null;
-  amount: number;
-  trade_date: string;
-  lot_type: string | null;
-}
-
-interface PendingRowLike {
-  owner: string;
-  scheme_code: string | null;
-  isin: string | null;
-  amount: number;
-  trade_date: string;
-  lot_type: string;
-}
-
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const PENDING_MATCH_DAYS = 3;
 const PENDING_CONFLICT_KEY = "user_id,owner,isin,trade_date,amount,lot_type";
 
 function isoToUtcMs(iso: string): number {
@@ -100,25 +82,8 @@ function shiftIsoDays(iso: string, days: number): string {
   return new Date(isoToUtcMs(iso) + days * 86400000).toISOString().slice(0, 10);
 }
 
-// Same owner + fund (scheme_code when both sides have a real one, else ISIN)
-// + amount + lot type, with the trade date within ±3 days.
-function evidenceMatchesPending(e: SettleEvidence, p: PendingRowLike): boolean {
-  if (e.owner !== p.owner) return false;
-  const eCode = e.scheme_code && isRealSchemeCode(e.scheme_code) ? e.scheme_code : null;
-  const pCode = p.scheme_code && isRealSchemeCode(p.scheme_code) ? p.scheme_code : null;
-  if (eCode && pCode) {
-    if (eCode !== pCode) return false;
-  } else if (!(e.isin && p.isin && e.isin === p.isin)) {
-    return false;
-  }
-  if (Math.abs(e.amount - p.amount) > 0.01) return false;
-  if (e.lot_type && p.lot_type && e.lot_type !== p.lot_type) return false;
-  if (!ISO_DATE_RE.test(e.trade_date) || !ISO_DATE_RE.test(p.trade_date)) return false;
-  return Math.abs(isoToUtcMs(e.trade_date) - isoToUtcMs(p.trade_date)) / 86400000 <= PENDING_MATCH_DAYS;
-}
-
-function pendingKey(p: { owner: string; isin: string | null; trade_date: string; amount: number; lot_type: string }) {
-  return `${p.owner}|${p.isin ?? ""}|${p.trade_date}|${p.amount.toFixed(2)}|${p.lot_type}`;
+function textOrNull(raw: unknown): string | null {
+  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
 }
 
 function parsePendingOrders(raw: unknown): PendingOrderInput[] {
@@ -253,24 +218,13 @@ async function planPendingOrders(
     }
   }
 
-  const allEvidence = [...csvEvidence, ...holdingsEvidence];
-  const settled = (p: PendingRowLike) => allEvidence.some((e) => evidenceMatchesPending(e, p));
-
-  const clearIds = existing.filter(settled).map((p) => p.id);
+  const clearIds = findSettledPending(existing, incoming, csvEvidence, holdingsEvidence).map((p) => p.id);
   const clearSet = new Set(clearIds);
   const remaining = existing.filter((p) => !clearSet.has(p.id));
-  const remainingKeys = new Set(remaining.map(pendingKey));
 
   // (b) Incoming PROCESSING orders, minus any already settled / cancelled
-  // and any already stored (same unique key).
-  const seen = new Set<string>();
-  const newPending = incoming.filter((p) => {
-    if (settled(p)) return false;
-    const key = pendingKey(p);
-    if (remainingKeys.has(key) || seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+  // and any already stored.
+  const newPending = findNewPending(incoming, remaining, [...csvEvidence, ...holdingsEvidence]);
 
   return {
     enabled: true,
@@ -690,6 +644,8 @@ export async function POST(request: Request) {
           mf_api_category: mfApiCategory,
           peer_group: peerGroup,
           settlement_id: lot.settlement_id ?? null,
+          order_tag: textOrNull(lot.order_tag),
+          ordered_at: textOrNull(lot.ordered_at),
         });
       }
 
@@ -763,6 +719,29 @@ export async function POST(request: Request) {
     }
 
     const serviceClient = createServiceClient();
+
+    // Both tables need migration_011's columns. Checked before anything is
+    // written: "replace" deletes the old lots first, so an insert failing on
+    // a missing column afterwards would lose them.
+    if (rows.length > 0) {
+      const checks = await Promise.all(
+        ["mf_holdings", "mf_transactions"].map((table) =>
+          serviceClient.from(table).select("order_tag, ordered_at").limit(1)
+        )
+      );
+      const columnError = checks.find((c) => c.error)?.error;
+      if (columnError) {
+        console.error("order_tag / ordered_at check failed:", columnError.message);
+        return NextResponse.json(
+          {
+            error:
+              "Nothing was imported: the database isn't ready. Run migration_011_order_source.sql in Supabase, then try again.",
+            detail: columnError.message,
+          },
+          { status: 503 }
+        );
+      }
+    }
 
     // SELL orders already recorded by an earlier import have already been
     // applied to holdings — re-uploading a CSV that contains them must not
@@ -957,6 +936,8 @@ export async function POST(request: Request) {
         nav: r.avg_nav,
         trade_date: r.as_on_date,
         settlement_id: r.settlement_id,
+        order_tag: r.order_tag,
+        ordered_at: r.ordered_at,
       }));
       const { error: buyTxnError } =
         buyTransactionRows.length > 0

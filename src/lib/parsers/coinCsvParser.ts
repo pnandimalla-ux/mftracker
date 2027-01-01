@@ -15,6 +15,13 @@ export interface CoinLot {
   exchange_order_id: string;
   lot_type: LotType;
   transactionType: "BUY" | "SELL";
+  // Where the order was placed: the normalised tag, or "untagged". SIP
+  // detection runs separately per source. Absent on the synthetic lot that
+  // stands in for a position netted against sells.
+  sip_source?: string;
+  // The CSV's own tag / ordered_at, saved as evidence for the lot type.
+  order_tag: string | null;
+  ordered_at: string | null;
 }
 
 export interface CoinFund {
@@ -87,6 +94,7 @@ export interface PendingOrder {
   trade_date: string; // ISO yyyy-mm-dd
   ordered_at: string;
   remarks: string;
+  sip_source: string;
 }
 
 // A BUY order that FAILED / was REJECTED / CANCELLED — only used to clear a
@@ -97,6 +105,7 @@ export interface CancelledOrder {
   amount: number;
   trade_date: string;
   lot_type: "sip" | "lumpsum";
+  sip_source: string;
 }
 
 export interface CoinParseResult {
@@ -202,9 +211,31 @@ function parseNum(raw: string | undefined): number {
 
 const CANCELLED_STATUSES = new Set(["FAILED", "REJECTED", "CANCELLED"]);
 
-// Same tag rule as COMPLETE BUY rows: only "coiniossip" is a SIP.
-function buyLotType(tag: string | undefined): "sip" | "lumpsum" {
-  return (tag ?? "").trim().toLowerCase() === "coiniossip" ? "sip" : "lumpsum";
+const normalizeTag = (tag: string | undefined) => (tag ?? "").trim().toLowerCase();
+
+// SIP or lumpsum for a BUY row of any status. First match wins. SIPs set up
+// on Coin web carry a plain "coinweb" tag or none at all, so the tag alone
+// can't tell them from a one-off purchase — the settlement ID can: one-off
+// orders are numbered by calendar year (2026161), SIPs by financial year
+// (2627167). A PROCESSING row has no settlement ID yet, so an untagged
+// lumpsum reads as a SIP until it settles (see findSettledPending).
+// `trade_date` may be ISO or DD/MM/YYYY.
+export function buyLotType(
+  tag: string | undefined,
+  settlement_id: string | undefined,
+  trade_date: string | undefined
+): "sip" | "lumpsum" {
+  const t = normalizeTag(tag);
+  if (t.includes("coiniossip")) return "sip";
+  if (t.startsWith("{")) return "lumpsum";
+  if (t === "coinios") return "lumpsum";
+  const year = (trade_date ?? "").match(/\d{4}/)?.[0];
+  if (year && (settlement_id ?? "").trim().slice(0, 4) === year) return "lumpsum";
+  return "sip";
+}
+
+function sipSource(tag: string | undefined): string {
+  return normalizeTag(tag) || "untagged";
 }
 
 interface PendingRow {
@@ -216,6 +247,7 @@ interface PendingRow {
   lot_type: "sip" | "lumpsum";
   ordered_at: string;
   remarks: string;
+  sip_source: string;
 }
 
 interface TransactionRow {
@@ -231,6 +263,9 @@ interface TransactionRow {
   exchange_order_id: string;
   lot_type: LotType;
   transactionType: "BUY" | "SELL";
+  sip_source: string;
+  order_tag: string | null;
+  ordered_at: string | null;
 }
 
 // Parses a Zerodha Coin "Order History" CSV export. Only COMPLETE orders
@@ -255,7 +290,7 @@ export async function parseCoinCsv(csvText: string): Promise<CoinParseResult> {
   const transactionRows: TransactionRow[] = [];
   const excluded_etfs: ExcludedRow[] = [];
   const pendingRows: PendingRow[] = [];
-  const cancelledRaw: { client_id: string; isin: string; amount: number; trade_date: string; lot_type: "sip" | "lumpsum" }[] = [];
+  const cancelledRaw: { client_id: string; isin: string; amount: number; trade_date: string; lot_type: "sip" | "lumpsum"; sip_source: string }[] = [];
 
   for (const r of parsed.data) {
     const status = (r.status ?? "").trim().toUpperCase();
@@ -274,7 +309,8 @@ export async function parseCoinCsv(csvText: string): Promise<CoinParseResult> {
         isin,
         amount,
         trade_date: parseCoinDate(r.trade_date ?? ""),
-        lot_type: buyLotType(r.tag),
+        lot_type: buyLotType(r.tag, r.settlement_id, parseCoinDate(r.trade_date ?? "")),
+        sip_source: sipSource(r.tag),
       };
       if (CANCELLED_STATUSES.has(status)) {
         cancelledRaw.push(base);
@@ -328,15 +364,11 @@ export async function parseCoinCsv(csvText: string): Promise<CoinParseResult> {
       nav,
       settlement_id: (r.settlement_id ?? "").trim(),
       exchange_order_id: (r.exchange_order_id ?? "").trim(),
-      // SELL rows carry no `tag` — lot_type is just "sell" for those; BUY
-      // rows keep the existing SIP/lumpsum detection off the `tag` column.
-      lot_type:
-        mode === "SELL"
-          ? "sell"
-          : (r.tag ?? "").trim().toLowerCase() === "coiniossip"
-            ? "sip"
-            : "lumpsum",
+      lot_type: mode === "SELL" ? "sell" : buyLotType(r.tag, r.settlement_id, tradeDate),
       transactionType: mode as "BUY" | "SELL",
+      sip_source: sipSource(r.tag),
+      order_tag: (r.tag ?? "").trim() || null,
+      ordered_at: (r.ordered_at ?? "").trim() || null,
     });
   }
 
@@ -456,6 +488,9 @@ export async function parseCoinCsv(csvText: string): Promise<CoinParseResult> {
           exchange_order_id: r.exchange_order_id,
           lot_type: r.lot_type,
           transactionType: r.transactionType,
+          sip_source: r.sip_source,
+          order_tag: r.order_tag,
+          ordered_at: r.ordered_at,
         }))
         .sort((a, b) => a.trade_date.localeCompare(b.trade_date));
 
@@ -531,6 +566,8 @@ export async function parseCoinCsv(csvText: string): Promise<CoinParseResult> {
       exchange_order_id: "",
       lot_type: "lumpsum",
       transactionType: "BUY",
+      order_tag: null,
+      ordered_at: null,
     };
 
     funds.push({
@@ -572,6 +609,7 @@ export async function parseCoinCsv(csvText: string): Promise<CoinParseResult> {
       trade_date: row.trade_date,
       ordered_at: row.ordered_at,
       remarks: row.remarks,
+      sip_source: row.sip_source,
     };
   });
 
@@ -581,6 +619,7 @@ export async function parseCoinCsv(csvText: string): Promise<CoinParseResult> {
     amount: row.amount,
     trade_date: row.trade_date,
     lot_type: row.lot_type,
+    sip_source: row.sip_source,
   }));
 
   const total_invested = funds.reduce((s, f) => s + f.total_invested, 0);
