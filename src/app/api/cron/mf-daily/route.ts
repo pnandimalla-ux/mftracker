@@ -1,8 +1,9 @@
 import { NextResponse } from "next/server";
 import { createServiceRoleClient } from "@/lib/supabase/serviceRoleClient";
-import { syncAllHoldingsForAllUsers } from "@/lib/nav/navSync";
+import { summariseSync, syncAllHoldings } from "@/lib/nav/navSync";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 export async function GET(request: Request) {
   const authHeader = request.headers.get("authorization");
@@ -12,21 +13,17 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const result = await syncAllHoldingsForAllUsers();
-  const status = result.failed === 0 ? "success" : result.synced === 0 ? "failed" : "partial";
+  const result = await syncAllHoldings();
+  const { status, message } = summariseSync(result);
 
   const supabase = createServiceRoleClient();
-  await supabase.from("mf_sync_log").insert({
+  const { error: logError } = await supabase.from("mf_sync_log").insert({
     cron_name: "mf-daily",
     status,
     rows_updated: result.synced,
-    error_message: result.errors.length > 0 ? result.errors.join("; ") : null,
+    error_message: message,
   });
+  if (logError) console.error("Failed to log mf-daily:", logError.message);
 
-  return NextResponse.json({
-    status,
-    synced: result.synced,
-    failed: result.failed,
-    errors: result.errors,
-  });
+  return NextResponse.json({ status, ...result });
 }

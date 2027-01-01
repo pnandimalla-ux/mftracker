@@ -19,12 +19,12 @@ async function main() {
 
   // Imported after dotenv so the database client sees the env vars.
   const { parseCoinCsv } = await import("@/lib/parsers/coinCsvParser");
-  const { fetchAmfiIsinMap } = await import("@/lib/amfi");
+  const { fetchAmfi } = await import("@/lib/amfi");
   const { findSchemeConflicts } = await import("@/lib/schemeConflicts");
   const { sameFundName } = await import("@/lib/mfapi");
   const { createServiceRoleClient } = await import("@/lib/supabase/serviceRoleClient");
 
-  const [parsed, amfi] = await Promise.all([parseCoinCsv(readFileSync(file, "utf8")), fetchAmfiIsinMap()]);
+  const [parsed, amfi] = await Promise.all([parseCoinCsv(readFileSync(file, "utf8")), fetchAmfi()]);
 
   const supabase = createServiceRoleClient();
   const saved: { owner: string; scheme_name: string; scheme_code: string }[] = [];
@@ -51,7 +51,7 @@ async function main() {
     const held = saved.some(
       (s) => s.owner === f.owner && (s.scheme_code === f.scheme_code || sameFundName(s.scheme_name, f.scheme_name))
     );
-    const scheme = amfi?.get(f.isin);
+    const scheme = amfi?.byIsin.get(f.isin);
     const bad = !!conflict || !f.scheme_code || (!!scheme && scheme.scheme_code !== f.scheme_code);
     if (bad) problems++;
     console.log(`${bad ? "!!" : "ok"}  ${f.isin}  ${f.scheme_name} (${f.owner})`);

@@ -476,8 +476,8 @@ export default function SettingsClient({
         <div className="mt-6 rounded-xl border border-slate-200 bg-white p-5">
           <h2 className="text-base font-semibold text-slate-800">NAV data</h2>
           <p className="mt-2 text-sm text-slate-500">
-            Refreshes the latest NAV for every fund you hold. Runs automatically at 8 PM IST on
-            weekdays.
+            Refreshes the latest NAV for every fund you hold. Runs automatically at 9 AM IST,
+            Tuesday to Saturday, once AMFI has published the previous day&apos;s NAVs.
           </p>
           <button
             type="button"

@@ -53,14 +53,14 @@ const parse = (...rows: string[]) => {
 };
 
 (async () => {
-  const map = parseAmfiNav(AMFI);
+  const map = parseAmfiNav(AMFI).byIsin;
   assert("AMFI: growth ISIN column", map.get("INF174KA1PD4")?.scheme_code === "152064");
   assert("AMFI: both ISIN columns point at the same code",
     map.get("INF846K01WS2")?.scheme_code === "135763" && map.get("INF846K01WQ6")?.scheme_code === "135763");
   assert("AMFI: '-', headings and doubly-listed ISINs are left out", map.size === 4, Array.from(map.keys()));
   assert("AMFI: name joins plan and option",
     map.get("INF174KA1PD4")?.scheme_name === "Kotak Multi Asset Allocation Fund - Direct Plan - Growth Option", map.get("INF174KA1PD4"));
-  const old = parseAmfiNav("119551;INF209KA12Z1;INF209KA13Z9;Old Layout Fund - Direct;103.1;01-Jan-2026");
+  const old = parseAmfiNav("119551;INF209KA12Z1;INF209KA13Z9;Old Layout Fund - Direct;103.1;01-Jan-2026").byIsin;
   assert("AMFI: older 6-column layout", old.get("INF209KA13Z9")?.scheme_name === "Old Layout Fund - Direct");
 
   assert("INF174KA1PD4 is in KNOWN_ISIN_MAP as 152064", KNOWN_ISIN_MAP.INF174KA1PD4?.scheme_code === "152064");

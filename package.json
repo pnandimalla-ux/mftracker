@@ -13,6 +13,7 @@
     "recategorise": "npx ts-node -r tsconfig-paths/register scripts/recategorise-holdings.ts",
     "test:sip": "npx ts-node -r tsconfig-paths/register scripts/check-sip-detection.ts",
     "test:pending": "npx ts-node -r tsconfig-paths/register scripts/check-coin-pending.ts",
+    "test:nav": "npx ts-node -r tsconfig-paths/register scripts/check-nav-sync.ts",
     "test:isin": "npx ts-node -r tsconfig-paths/register scripts/check-isin-resolution.ts",
     "check:isin": "npx ts-node -r tsconfig-paths/register scripts/check-isin.ts",
     "test:classify": "npx ts-node -r tsconfig-paths/register scripts/check-lot-classification.ts"

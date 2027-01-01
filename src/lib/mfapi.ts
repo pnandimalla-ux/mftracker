@@ -1,4 +1,7 @@
 import { createServiceRoleClient } from "@/lib/supabase/serviceRoleClient";
+import { fetchAmfi } from "@/lib/amfi";
+import { saveNav } from "@/lib/nav/navCache";
+import type { HistoryEntry, NavPoint } from "@/lib/nav/navMerge";
 
 const MFAPI_TIMEOUT_MS = 5000;
 const NAV_HISTORY_TTL_MS = 24 * 60 * 60 * 1000;
@@ -158,9 +161,8 @@ async function runMfapiSearch(q: string): Promise<MfapiSearchResult[]> {
 // name match — a wrong scheme_code is worse than a manual placeholder.
 //
 // `strict` applies that confidence bar to the literal search too and never
-// falls back to an arbitrary first result — used when silently re-pointing
-// existing lots (navSync), where nobody reviews the match, and by Coin imports,
-// which also check the match's ISIN (schemeResolver).
+// falls back to an arbitrary first result — used by Coin imports, which also
+// check the match's ISIN (schemeResolver).
 const CONFIDENT_MATCH_SCORE = 0.75;
 
 export async function searchDirectGrowthScheme(
@@ -282,11 +284,6 @@ export interface MfapiNavForDate {
   nav_date: string; // ISO yyyy-mm-dd, matches the requested date
 }
 
-interface MfapiHistoryEntry {
-  date: string;
-  nav: string;
-}
-
 // Best-effort: ensures mf_nav_cache has the nav_history/nav_history_fetched_at
 // columns used to cache full NAV histories. Cheap and idempotent (ADD COLUMN
 // IF NOT EXISTS), but we still only attempt it once per warm server instance.
@@ -313,7 +310,7 @@ function ensureNavHistoryColumns(): Promise<void> {
 
 async function getCachedNavHistory(
   schemeCode: string
-): Promise<{ history: MfapiHistoryEntry[]; schemeName: string } | null> {
+): Promise<{ history: HistoryEntry[]; schemeName: string } | null> {
   try {
     const supabase = createServiceRoleClient();
     const { data, error } = await supabase
@@ -325,7 +322,7 @@ async function getCachedNavHistory(
     if (error || !data) return null;
 
     const fetchedAt = data.nav_history_fetched_at as string | null;
-    const history = data.nav_history as MfapiHistoryEntry[] | null;
+    const history = data.nav_history as HistoryEntry[] | null;
 
     if (
       !fetchedAt ||
@@ -343,75 +340,50 @@ async function getCachedNavHistory(
   }
 }
 
-async function fetchAndCacheNavHistory(
-  schemeCode: string,
-  timeoutMs = MFAPI_TIMEOUT_MS
-): Promise<{ history: MfapiHistoryEntry[]; schemeName: string } | null> {
-  const res = await fetchWithTimeout(`https://api.mfapi.in/mf/${schemeCode}`, timeoutMs);
-  if (!res.ok) return null;
-
-  const json = await res.json();
-  const history: MfapiHistoryEntry[] = Array.isArray(json?.data) ? json.data : [];
-  if (history.length === 0) return null;
-
-  const schemeName = typeof json?.meta?.scheme_name === "string" ? json.meta.scheme_name : "";
-
-  await ensureNavHistoryColumns();
-  try {
-    const supabase = createServiceRoleClient();
-    await supabase.from("mf_nav_cache").upsert({
-      scheme_code: schemeCode,
-      scheme_name: schemeName || null,
-      nav_history: history,
-      nav_history_fetched_at: new Date().toISOString(),
-    });
-  } catch (err) {
-    console.error(`Failed to cache nav_history for ${schemeCode}:`, err);
-  }
-
-  return { history, schemeName };
-}
-
-// One full-history fetch that refreshes both the latest NAV and the cached
-// nav_history — used by Sync NAV / the daily cron so the value chart and
-// day change never lag behind the headline NAV. Throws on failure.
-export async function refreshNavAndHistory(
-  schemeCode: string,
-  timeoutMs = 10000
-): Promise<{ nav: number; nav_date: string }> {
+// A scheme's full history from mfapi.in, as a cache update. Throws on failure.
+async function downloadHistory(schemeCode: string, timeoutMs: number) {
   const res = await fetchWithTimeout(`https://api.mfapi.in/mf/${schemeCode}`, timeoutMs);
   if (!res.ok) throw new Error(`mfapi.in returned ${res.status} for scheme ${schemeCode}`);
 
   const json = await res.json();
-  const history: MfapiHistoryEntry[] = Array.isArray(json?.data) ? json.data : [];
-  const latest = history[0];
-  const nav = Number(latest?.nav);
-  if (!latest || !Number.isFinite(nav) || nav <= 0) {
-    throw new Error(`No NAV data for scheme ${schemeCode}`);
-  }
-  const nav_date = toIsoDate(String(latest.date));
-  const schemeName = typeof json?.meta?.scheme_name === "string" ? json.meta.scheme_name : null;
-  const now = new Date().toISOString();
+  const fetched: HistoryEntry[] = Array.isArray(json?.data) ? json.data : [];
+  if (fetched.length === 0) throw new Error(`No NAV data for scheme ${schemeCode}`);
+  const schemeName = typeof json?.meta?.scheme_name === "string" ? json.meta.scheme_name : "";
 
   await ensureNavHistoryColumns();
-  const supabase = createServiceRoleClient();
-  const { error } = await supabase.from("mf_nav_cache").upsert({
+  return {
     scheme_code: schemeCode,
     scheme_name: schemeName,
-    nav,
-    nav_date,
-    fetched_at: now,
-    nav_history: history,
-    nav_history_fetched_at: now,
-  });
-  if (error) throw new Error(`Failed to upsert nav cache for ${schemeCode}: ${error.message}`);
-
-  return { nav, nav_date };
+    latest: { nav: Number(fetched[0].nav), date: toIsoDate(String(fetched[0].date)) },
+    fullHistory: fetched,
+  };
 }
 
-export interface NavPoint {
-  date: string; // ISO yyyy-mm-dd
-  nav: number;
+// History for charts and date lookups: mfapi.in's, plus any cached dates it
+// lacks. Still returned when it can't be cached. Throws if mfapi.in fails.
+async function fetchAndCacheNavHistory(
+  schemeCode: string,
+  timeoutMs = MFAPI_TIMEOUT_MS
+): Promise<{ history: HistoryEntry[]; schemeName: string }> {
+  const update = await downloadHistory(schemeCode, timeoutMs);
+  try {
+    const { history } = await saveNav(update);
+    return { history, schemeName: update.scheme_name };
+  } catch (err) {
+    console.error(`Failed to cache nav_history for ${schemeCode}:`, err);
+    return { history: update.fullHistory, schemeName: update.scheme_name };
+  }
+}
+
+// One full-history fetch that refreshes both the latest NAV and the cached
+// nav_history. Returns the NAV now in the cache. Throws on failure.
+export async function refreshNavAndHistory(
+  schemeCode: string,
+  timeoutMs = 10000
+): Promise<{ nav: number; nav_date: string }> {
+  const { nav, nav_date } = await saveNav(await downloadHistory(schemeCode, timeoutMs));
+  if (!nav || !nav_date) throw new Error(`No NAV data for scheme ${schemeCode}`);
+  return { nav, nav_date };
 }
 
 // A day change is only meaningful between consecutive trading days.
@@ -467,7 +439,7 @@ export async function getNavHistories(
   const dayChangeStale = new Set<string>();
   if (schemeCodes.length === 0) return { histories: result, dayChangeStale };
 
-  const toPoints = (rows: MfapiHistoryEntry[]): NavPoint[] =>
+  const toPoints = (rows: HistoryEntry[]): NavPoint[] =>
     rows
       .map((r) => ({ date: toIsoDate(r.date), nav: Number(r.nav) }))
       .filter((p) => Number.isFinite(p.nav) && p.nav > 0)
@@ -491,7 +463,7 @@ export async function getNavHistories(
       latestByCode.set(row.scheme_code, { date: row.nav_date, nav: Number(row.nav) });
     }
     if (Array.isArray(row.nav_history) && row.nav_history.length > 0) {
-      result.set(row.scheme_code, toPoints(row.nav_history as MfapiHistoryEntry[]));
+      result.set(row.scheme_code, toPoints(row.nav_history as HistoryEntry[]));
     }
   }
 
@@ -502,7 +474,7 @@ export async function getNavHistories(
     toFetch.map(async (code) => {
       try {
         const fetched = await fetchAndCacheNavHistory(code);
-        if (fetched) result.set(code, toPoints(fetched.history));
+        result.set(code, toPoints(fetched.history));
       } catch (err) {
         console.error(`getNavHistories: fetch failed for ${code}:`, err);
       }
@@ -524,10 +496,7 @@ async function fetchNavForDateFromHistory(
 ): Promise<MfapiNavForDate | null> {
   try {
     const cached = await getCachedNavHistory(schemeCode);
-    const { history, schemeName } = cached ?? (await fetchAndCacheNavHistory(schemeCode)) ?? {
-      history: [],
-      schemeName: "",
-    };
+    const { history, schemeName } = cached ?? (await fetchAndCacheNavHistory(schemeCode));
 
     const match = history.find((row) => toIsoDate(row.date) === isoDate);
     if (!match) return null;
@@ -571,21 +540,21 @@ export async function fetchNavForDate(
   return fetchNavForDateFromHistory(schemeCode, isoDate);
 }
 
-// Best-effort: fetches the latest NAV for a scheme and upserts it into the
-// shared mf_nav_cache table (via the service-role client, since regular
-// users only have SELECT access to that table). Never throws.
+// Best-effort: saves a scheme's latest NAV to the shared mf_nav_cache table,
+// from AMFI, or mfapi.in when AMFI is down or lacks the scheme. Never throws.
 export async function refreshNavCache(schemeCode: string): Promise<void> {
   try {
+    const quote = (await fetchAmfi())?.navByCode.get(schemeCode);
+    if (quote) {
+      await saveNav({ scheme_code: schemeCode, scheme_name: quote.scheme_name, latest: quote });
+      return;
+    }
     const latest = await fetchLatestNav(schemeCode);
     if (!latest) return;
-
-    const supabase = createServiceRoleClient();
-    await supabase.from("mf_nav_cache").upsert({
-      scheme_code: latest.schemeCode,
+    await saveNav({
+      scheme_code: schemeCode,
       scheme_name: latest.schemeName || null,
-      nav: latest.nav,
-      nav_date: latest.navDate,
-      fetched_at: new Date().toISOString(),
+      latest: { nav: latest.nav, date: latest.navDate },
     });
   } catch (err) {
     console.error(`refreshNavCache(${schemeCode}) failed:`, err);

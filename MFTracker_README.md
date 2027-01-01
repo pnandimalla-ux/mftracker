@@ -34,7 +34,7 @@ Single login → Praveen logs in → sees both portfolios with a Family / Pravee
 | Database | Supabase — shared with StockSense-AI, `mf_` prefixed tables only |
 | Auth | Supabase Auth — reuses existing users table |
 | AI Engine | Claude API — `claude-sonnet-4-6` |
-| NAV Data | mfapi.in — free, no auth required |
+| NAV Data | AMFI (latest NAVs) + mfapi.in (past history, fallback) — free, no auth required |
 | Holdings Data | AMFI monthly portfolio disclosure (planned) |
 | Holdings Import | Zerodha Coin order history CSV (primary) |
 | Hosting | Vercel (Hobby plan) |
@@ -225,7 +225,14 @@ Set in Vercel → Settings → Environment Variables AND in local `.env.local`.
 
 ## Data Sources
 
-### mfapi.in (NAV and returns)
+### AMFI (latest NAVs, scheme codes)
+- `https://www.amfiindia.com/spages/NAVAll.txt` (redirects to portal.amfiindia.com) — every scheme's latest NAV; `code;ISIN;ISIN;name;plan;option;NAV;date`. Downloaded once per sync
+- `https://portal.amfiindia.com/DownloadNAVHistoryReport_Po.aspx?frmdt=01-Dec-2026&todt=31-Dec-2026` — fills missing days (max 31); **different column order**: `code;name;plan;option;ISIN;ISIN;NAV;date`
+- All `mf_nav_cache` NAV writes go through `saveNav` (`src/lib/nav/navCache.ts`): a NAV never replaces a newer one, and `nav_history` is merged, never replaced
+- A sync that leaves a held scheme's NAV more than 4 days old is logged as `partial`, naming the schemes and dates
+- A sync never changes a saved `scheme_code`. Funds on a `manual-…` placeholder show "NAV not available: fund code not verified"
+
+### mfapi.in (NAV history and returns)
 - Free, no authentication
 - `GET https://api.mfapi.in/mf/{scheme_code}` → full NAV history
 - `GET https://api.mfapi.in/mf/{scheme_code}/latest` → latest NAV only
@@ -302,7 +309,7 @@ Set in Vercel → Settings → Environment Variables AND in local `.env.local`.
 ### Cron (protected by CRON_SECRET header)
 | Route | Schedule | Description |
 |---|---|---|
-| `/api/cron/mf-daily` | 8 PM IST weekdays | NAV sync for all users |
+| `/api/cron/mf-daily` | 9 AM IST Tue–Sat | NAV sync for all users (after AMFI publishes the previous day's NAVs) |
 | `/api/cron/mf-weekly` | 6:30 AM IST Sunday | Tier 1 peer sync (held categories) |
 | `/api/cron/mf-monthly` | 7:30 AM IST 1st of month | Tier 2 peer sync (all categories) |
 
@@ -614,7 +621,7 @@ Folio 31011462344 — Invesco India Focused Fund shows KYC: NOT OK in MFCentral 
 |---|---|
 | After any buy/sell | Export Coin CSV → Import in MFTracker → verify holdings |
 | Any time | Enter new SIP details in SIP calendar if SIP added/changed |
-| Weekly (auto) | NAV sync runs automatically at 8 PM IST weekdays |
+| Weekly (auto) | NAV sync runs automatically at 9 AM IST, Tuesday to Saturday |
 | Weekly (auto) | Peer sync runs automatically at 6:30 AM IST Sunday |
 | Monthly (auto) | Full category sync runs on 1st of every month |
 | 12th of month | Check mf_sync_log that AMFI holdings sync completed |

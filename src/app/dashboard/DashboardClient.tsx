@@ -20,6 +20,7 @@ import {
   LOSS_BG,
   toneText,
 } from "@/lib/format";
+import { isNavStale } from "@/lib/nav/navMerge";
 import {
   MIN_XIRR_HOLDING_DAYS,
   PERIODS,
@@ -235,10 +236,6 @@ function formatNavDate(iso: string, withYear = true): string {
   });
 }
 
-// A NAV this many days older than the newest one on the page is flagged
-// (usually a fund whose sync failed).
-const STALE_NAV_DAYS = 3;
-
 function formatUnits(n: number): string {
   return parseFloat(n.toFixed(3)).toString();
 }
@@ -409,7 +406,17 @@ function SearchIcon() {
   );
 }
 
-function NavMissingBadge() {
+function NavMissingBadge({ codeVerified }: { codeVerified: boolean }) {
+  if (!codeVerified) {
+    return (
+      <span
+        className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-700"
+        title="This fund was saved without a scheme code confirmed by ISIN, so it's shown at cost and excluded from P&L % comparisons. Syncing won't change that."
+      >
+        NAV not available: fund code not verified
+      </span>
+    );
+  }
   return (
     <span
       className="shrink-0 rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-700"
@@ -1053,11 +1060,17 @@ export default function DashboardClient({
       const res = await fetch("/api/mf/nav/sync", { method: "POST" });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error ?? "Sync failed");
-      const resolvedCount = Array.isArray(json.resolved) ? json.resolved.length : 0;
+      const staleCount = Array.isArray(json.stale) ? json.stale.length : 0;
+      const unresolvedCount = Array.isArray(json.unresolved) ? json.unresolved.length : 0;
+      const funds = (n: number) => `${n} fund${n === 1 ? "" : "s"}`;
       showToast(
-        resolvedCount > 0
-          ? `NAV updated · matched ${resolvedCount} fund${resolvedCount === 1 ? "" : "s"} to a scheme code`
-          : "NAV updated"
+        [
+          json.synced === 0 && json.failed > 0 ? "NAV sync failed" : "NAV updated",
+          staleCount > 0 ? `${funds(staleCount)} still on an old NAV` : null,
+          unresolvedCount > 0 ? `${funds(unresolvedCount)} without a verified code` : null,
+        ]
+          .filter(Boolean)
+          .join(" · ")
       );
       await loadHoldings();
       loadHistory(owner);
@@ -1463,11 +1476,15 @@ export default function DashboardClient({
       if (!res.ok) throw new Error(json.error ?? "Failed to add lot");
 
       const created = json.data as MFHolding;
-      const currentValue = units * avgNav;
+      // Same NAV as the fund's other lots, or at cost when it has none — as
+      // GET /api/mf/holdings would return it.
+      const currentNav = group.current_nav ?? avgNav;
+      const currentValue = units * currentNav;
       const newLot: HoldingWithPeer = {
         ...created,
-        current_nav: avgNav,
-        nav_date: created.as_on_date,
+        current_nav: currentNav,
+        nav_date: group.nav_date,
+        nav_missing: group.current_nav === null,
         current_value: currentValue,
         pnl: currentValue - invested,
         pnl_pct: invested > 0 ? ((currentValue - invested) / invested) * 100 : 0,
@@ -1978,7 +1995,7 @@ export default function DashboardClient({
           <span className="shrink-0 text-[10px] font-medium text-slate-500">{group.lot_count} lots</span>
         )}
         {owner === "family" && <OwnerBadge owner={group.owner} size="sm" />}
-        {group.nav_missing && <NavMissingBadge />}
+        {group.nav_missing && <NavMissingBadge codeVerified={group.scheme_code !== null} />}
       </div>
     </div>
   );
@@ -1999,16 +2016,13 @@ export default function DashboardClient({
 
   const allocationPct = (g: HoldingGroup) => (portfolioValue > 0 ? (g.current_value / portfolioValue) * 100 : 0);
 
-  const isNavStale = (g: HoldingGroup) =>
-    g.nav_date !== null &&
-    newestNavDate !== null &&
-    (parseIsoDate(newestNavDate).getTime() - parseIsoDate(g.nav_date).getTime()) / 86400000 > STALE_NAV_DAYS;
+  const staleNavCount = groupedHoldings.filter((g) => g.nav_date !== null && isNavStale(g.nav_date)).length;
 
   const navTooltip = (g: HoldingGroup) =>
     `${g.nav_date ? `NAV as of ${formatNavDate(g.nav_date)}` : "NAV date unknown"} · ${formatUnits(g.total_units)} units`;
 
   const renderStaleNavDate = (g: HoldingGroup) =>
-    isNavStale(g) && g.nav_date ? (
+    g.nav_date && isNavStale(g.nav_date) ? (
       <span className="ml-1 text-[10px] font-medium text-amber-600">{formatNavDate(g.nav_date, false)}</span>
     ) : null;
 
@@ -2199,7 +2213,21 @@ export default function DashboardClient({
           </div>
 
           <div className="flex min-w-0 items-center gap-2.5">
-            <p className="truncate text-xs text-slate-400">
+            <p className="text-right text-xs text-slate-400 sm:truncate">
+              {newestNavDate && (
+                <>
+                  <span className={isNavStale(newestNavDate) ? "font-medium text-amber-600" : "text-slate-600"}>
+                    NAV as of {formatNavDate(newestNavDate)}
+                  </span>
+                  {staleNavCount > 0 && !isNavStale(newestNavDate) && (
+                    <span className="font-medium text-amber-600">
+                      {" "}
+                      ({staleNavCount} fund{staleNavCount === 1 ? "" : "s"} older)
+                    </span>
+                  )}
+                  {" · "}
+                </>
+              )}
               <span title={lastSynced ? `NAV last synced ${new Date(lastSynced).toLocaleString("en-IN")}` : undefined}>
                 Updated {formatAgo(lastSynced)}
               </span>

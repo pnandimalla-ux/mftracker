@@ -1,4 +1,4 @@
-import type { NavPoint } from "@/lib/mfapi";
+import type { NavPoint } from "@/lib/nav/navMerge";
 
 // Pure helpers behind GET /api/mf/portfolio/history: replays the current
 // lots against each fund's NAV history to get "cumulative invested" vs

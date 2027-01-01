@@ -1,6 +1,6 @@
 // Scheme code for each ISIN. A code is only ever returned after its ISIN has
 // been checked — a fund name alone is never enough.
-import { fetchAmfiIsinMap } from "@/lib/amfi";
+import { fetchAmfi } from "@/lib/amfi";
 import { fetchSchemeIsin, searchDirectGrowthScheme } from "@/lib/mfapi";
 import { KNOWN_ISIN_MAP } from "@/lib/peers/isinMapping";
 
@@ -26,10 +26,10 @@ export async function resolveSchemeCodes(
   });
   if (unknown.length === 0) return out;
 
-  const amfi = await fetchAmfiIsinMap();
+  const amfi = await fetchAmfi();
   await Promise.all(
     unknown.map(async ([isin, name]) => {
-      const scheme = amfi?.get(isin);
+      const scheme = amfi?.byIsin.get(isin);
       if (scheme) {
         out.set(isin, { scheme_code: scheme.scheme_code, source: "amfi" });
         return;
