@@ -6,7 +6,7 @@ import { syncNewFund } from "@/lib/peers/tier3Sync";
 import { isRealSchemeCode } from "@/lib/peers/peerSync";
 import { derivePeerGroup } from "@/lib/peers/peerGroup";
 import { CATEGORY_OPTIONS } from "@/lib/categoryOptions";
-import { findNewPending, findSettledPending, PENDING_MATCH_DAYS, type SettleEvidence } from "@/lib/pendingMatch";
+import { PENDING_MATCH_DAYS, reconcilePending, type SettleEvidence } from "@/lib/pendingMatch";
 
 export const maxDuration = 60;
 
@@ -68,6 +68,7 @@ interface CancelledOrderInput {
   amount: number;
   trade_date: string;
   lot_type: "sip" | "lumpsum";
+  order_tag: string | null;
 }
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -125,8 +126,9 @@ function parseCancelledOrders(raw: unknown): CancelledOrderInput[] {
     const amount = Number(r.amount);
     const tradeDate = typeof r.trade_date === "string" ? r.trade_date.trim() : "";
     const lotType = r.lot_type === "sip" || r.lot_type === "lumpsum" ? r.lot_type : "lumpsum";
+    const source = textOrNull(r.sip_source);
     if (!owner || !isin || !Number.isFinite(amount) || amount <= 0 || !ISO_DATE_RE.test(tradeDate)) continue;
-    out.push({ isin, owner, amount, trade_date: tradeDate, lot_type: lotType });
+    out.push({ isin, owner, amount, trade_date: tradeDate, lot_type: lotType, order_tag: source === "untagged" ? null : source });
   }
   return out;
 }
@@ -186,11 +188,12 @@ async function planPendingOrders(
         amount: Number(lot.amount),
         trade_date: lot.trade_date,
         lot_type: lot.lot_type ?? null,
+        order_tag: textOrNull(lot.order_tag),
       });
     }
   }
   for (const c of cancelled) {
-    csvEvidence.push({ owner: c.owner, scheme_code: null, isin: c.isin, amount: c.amount, trade_date: c.trade_date, lot_type: c.lot_type });
+    csvEvidence.push({ owner: c.owner, scheme_code: null, isin: c.isin, amount: c.amount, trade_date: c.trade_date, lot_type: c.lot_type, order_tag: c.order_tag });
   }
 
   // (c) COMPLETE lots already in mf_holdings — an order that settled in an
@@ -218,13 +221,12 @@ async function planPendingOrders(
     }
   }
 
-  const clearIds = findSettledPending(existing, incoming, csvEvidence, holdingsEvidence).map((p) => p.id);
+  // (b) Incoming PROCESSING orders, minus any already settled / cancelled
+  // and any already stored, come back as newPending.
+  const { settled, newPending } = reconcilePending(existing, incoming, csvEvidence, holdingsEvidence);
+  const clearIds = settled.map((p) => p.id);
   const clearSet = new Set(clearIds);
   const remaining = existing.filter((p) => !clearSet.has(p.id));
-
-  // (b) Incoming PROCESSING orders, minus any already settled / cancelled
-  // and any already stored.
-  const newPending = findNewPending(incoming, remaining, [...csvEvidence, ...holdingsEvidence]);
 
   return {
     enabled: true,

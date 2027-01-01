@@ -218,7 +218,7 @@ const normalizeTag = (tag: string | undefined) => (tag ?? "").trim().toLowerCase
 // can't tell them from a one-off purchase — the settlement ID can: one-off
 // orders are numbered by calendar year (2026161), SIPs by financial year
 // (2627167). A PROCESSING row has no settlement ID yet, so an untagged
-// lumpsum reads as a SIP until it settles (see findSettledPending).
+// lumpsum reads as a SIP until it settles (see reconcilePending).
 // `trade_date` may be ISO or DD/MM/YYYY.
 export function buyLotType(
   tag: string | undefined,

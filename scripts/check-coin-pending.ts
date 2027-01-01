@@ -2,7 +2,7 @@
 // Run with `npm run test:pending`. mfapi.in is stubbed out so this runs
 // offline and deterministically (scheme_code resolves to null).
 import { parseCoinCsv } from "@/lib/parsers/coinCsvParser";
-import { findNewPending, findSettledPending, type PendingRowLike } from "@/lib/pendingMatch";
+import { reconcilePending } from "@/lib/pendingMatch";
 
 globalThis.fetch = (async () =>
   new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } })) as typeof fetch;
@@ -49,23 +49,44 @@ function assert(name: string, ok: boolean, detail = "") {
   assert("overall total_invested is ₹20,000", result.total_invested === 20000, `got ${result.total_invested}`);
   assert("geetha owner_split is ₹20,000", result.owner_split.geetha === 20000);
 
-  // A blank-tag lumpsum is saved as a pending SIP, then settles as a lumpsum.
-  const order = (lot_type: string, trade_date = "2026-12-10"): PendingRowLike => ({
-    owner: "geetha", scheme_code: "100", isin: "INF000TEST", amount: 10000, trade_date, lot_type,
+  // --- Matching settled orders to pending ones (src/lib/pendingMatch.ts) ---
+  const WEB_JSON = '{"tag": ["coinweb"]}';
+  const order = (lot_type: string, day: string, order_tag: string | null = null) => ({
+    owner: "geetha", scheme_code: "100", isin: "INF000TEST", amount: 10000, trade_date: `2026-12-${day}`, lot_type, order_tag,
   });
-  const pendingSip = order("sip");
-  const settledIds = (...args: Parameters<typeof findSettledPending<PendingRowLike>>) => findSettledPending(...args).length;
-  assert("pending sip clears on a same-type lot", settledIds([pendingSip], [], [order("sip", "2026-12-11")], []) === 1);
-  assert("pending sip clears when it settles as lumpsum", settledIds([pendingSip], [], [order("lumpsum")], []) === 1);
-  assert("not cleared by other type while still PROCESSING", settledIds([pendingSip], [pendingSip], [order("lumpsum", "2026-12-09")], []) === 0);
-  assert("not cleared by an older saved lot of the other type", settledIds([pendingSip], [], [], [order("lumpsum", "2026-12-09")]) === 0);
-  {
-    const both = [pendingSip, order("lumpsum")];
-    const cleared = findSettledPending(both, [], [order("lumpsum")], []);
-    assert("one lumpsum lot clears only the lumpsum order", cleared.length === 1 && cleared[0].lot_type === "lumpsum");
-  }
-  assert("order saved as the other type isn't saved twice", findNewPending([pendingSip], [order("lumpsum")], []).length === 0);
-  assert("a real SIP + lumpsum pair is saved as two", findNewPending([pendingSip, order("lumpsum")], [], []).length === 2);
+  type O = ReturnType<typeof order>;
+  const run = (existing: O[], csv: O[], incoming: O[] = [], holdings: O[] = []) => {
+    const r = reconcilePending(existing, incoming, csv, holdings);
+    const show = (list: O[]) => list.map((p) => `${p.lot_type}@${p.trade_date.slice(8)}`).join(",");
+    return `${show(r.settled)}|${show(r.newPending)}`;
+  };
+  const expect = (name: string, got: string, want: string) => assert(name, got === want, `got ${got}`);
+  const sip = (day: string, tag: string | null = null) => order("sip", day, tag);
+  const lump = (day: string, tag: string | null = null) => order("lumpsum", day, tag);
+
+  // Rule 1: same type wins, even when the other type is closer in date.
+  expect("1: lumpsum lot clears the lumpsum, not a closer sip", run([sip("10"), lump("12")], [lump("10")]), "lumpsum@12|");
+  expect("1: sip with both lots takes the sip lot, leaving the lumpsum lot unused", run([sip("10"), sip("13")], [sip("10"), lump("10", "coinios")]), "sip@10|");
+  // Rule 2: only sip -> lumpsum.
+  expect("2: pending sip clears on a blank-tag lumpsum", run([sip("10")], [lump("10")]), "sip@10|");
+  expect("2: pending lumpsum never clears on a sip", run([lump("10")], [sip("10")]), "|");
+  // Rule 3: a tagged order never matches across types.
+  expect("3: JSON coinweb lumpsum doesn't clear a sip 2 days apart", run([sip("10", "coiniossip")], [lump("12", WEB_JSON)]), "|");
+  expect("3: coinios lumpsum doesn't clear a sip", run([sip("10")], [lump("10", "coinios")]), "|");
+  expect("3: a whitespace tag counts as blank", run([sip("10")], [lump("10", "  ")]), "sip@10|");
+  expect("3: a tagged lumpsum still clears a pending lumpsum", run([lump("10")], [lump("12", WEB_JSON)]), "lumpsum@10|");
+  // Rule 4: one lot, one order.
+  expect("4: one sip lot clears only the closest of two sips", run([sip("08"), sip("10")], [sip("10")]), "sip@10|");
+  expect("4: one blank lumpsum clears only one of two sips", run([sip("08"), sip("10")], [lump("10")]), "sip@10|");
+  expect("4: two lots clear two", run([sip("08"), sip("10")], [sip("08"), sip("10")]), "sip@08,sip@10|");
+  expect("4: a lot in both the CSV and holdings counts once", run([sip("08"), sip("10")], [sip("10")], [], [sip("10")]), "sip@10|");
+  expect("4: a lot used by a saved order doesn't drop a new one", run([sip("10")], [sip("10")], [sip("12")]), "sip@10|sip@12");
+  // Other guards.
+  expect("no cross-type clear while still PROCESSING", run([sip("10")], [lump("09")], [sip("10")]), "|");
+  expect("no cross-type clear from an older saved lot", run([sip("10")], [], [], [lump("09")]), "|");
+  expect("same-type lot saved earlier still clears", run([sip("10")], [], [], [sip("11")]), "sip@10|");
+  expect("order saved as the other type isn't saved twice", run([lump("10")], [], [sip("10")]), "|");
+  expect("a real sip + lumpsum pair is saved as two", run([], [], [sip("10"), lump("10")]), "|sip@10,lumpsum@10");
 
   if (failures > 0) {
     console.error(`\n${failures} check(s) failed`);
