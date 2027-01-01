@@ -1,6 +1,7 @@
 import { redirect } from "next/navigation";
 import { getAuthedUser } from "@/lib/supabase/getAuthedUser";
 import ImportClient from "./ImportClient";
+import { loadImportSells, type ImportSell } from "@/lib/importSells";
 import type { MFCASImport } from "@/types/mf";
 
 export default async function ImportPage() {
@@ -56,11 +57,21 @@ export default async function ImportPage() {
     console.error("Import page: failed to load pending order counts", err);
   }
 
+  // Imports with sales can't be deleted. If this fails the page just doesn't
+  // show it up front: the delete route checks again.
+  let importSells: Record<string, ImportSell[]> = {};
+  try {
+    importSells = await loadImportSells(supabase, user.id);
+  } catch (err) {
+    console.error("Import page: failed to load sales per import", err);
+  }
+
   return (
     <ImportClient
       userEmail={user.email ?? ""}
       initialImportHistory={importHistory}
       initialPendingCounts={pendingCounts}
+      importSells={importSells}
     />
   );
 }

@@ -4,7 +4,10 @@
 import { FakeSupabase, FAKE_SUPABASE_URL } from "./fakeSupabase";
 process.env.NEXT_PUBLIC_SUPABASE_URL = FAKE_SUPABASE_URL;
 process.env.SUPABASE_SERVICE_ROLE_KEY = "test";
+import { readFileSync } from "node:fs";
+import { createClient as createSupabaseClient } from "@supabase/supabase-js";
 import { withRealCodes } from "@/lib/importData";
+import { IMPORT_HAS_SALES_MESSAGE } from "@/lib/importSells";
 import { mergeOrders, planHasChanges, planImport, type CsvFund, type FundPlan, type ImportMode, type SavedState } from "@/lib/importPlan";
 import { parseCoinCsv } from "@/lib/parsers/coinCsvParser";
 
@@ -26,7 +29,12 @@ require.cache[serverClient] = {
   id: serverClient,
   filename: serverClient,
   loaded: true,
-  exports: { createClient: () => ({ auth: { getUser: async () => ({ data: { user: { id: "u" } } }) } }) },
+  exports: {
+    createClient: () => {
+      const client = createSupabaseClient(FAKE_SUPABASE_URL, "test");
+      return { auth: { getUser: async () => ({ data: { user: { id: "u" } } }) }, from: client.from.bind(client) };
+    },
+  },
 } as unknown as NodeJS.Module;
 console.error = () => {}; // expected failures are asserted on instead
 
@@ -249,8 +257,54 @@ async function routeTests() {
   check("route: the same file then imports", [r.json.errors, held().filter((h) => h[0] === "119247")], [[], [["119247", "2026-09-03", 70, 8750], ["119247", "2026-10-01", 10, 1000]]]);
 }
 
+async function deleteTests() {
+  const { DELETE } = await import("@/app/api/mf/import/[id]/route");
+  const remove = async (id: string) => {
+    const res = await DELETE(new Request("http://test", { method: "DELETE" }), { params: { id } });
+    return { status: res.status, json: await res.json() };
+  };
+  const row = (id: string, import_id: string, extra = {}) => ({ id, import_id, user_id: "u", owner: "geetha", scheme_code: "1", scheme_name: "Alpha Fund", ...extra });
+  const sale = { trade_date: "2026-09-10", units: 50, amount: 6000, settlement_id: "s" };
+  const tables = () => ({
+    mf_cas_imports: [{ id: "buys", user_id: "u" }, { id: "sales", user_id: "u" }, { id: "ledger-only", user_id: "u" }, { id: "other", user_id: "someone" }],
+    mf_holdings: [row("h1", "buys"), row("h2", "sales")],
+    mf_transactions: [
+      row("t1", "buys", { transaction_type: "BUY" }),
+      row("t2", "sales", { transaction_type: "SELL", ...sale }),
+      row("t3", "ledger-only", { transaction_type: "SELL", ...sale }),
+    ],
+    mf_sell_transactions: [row("s1", "sales", sale)],
+    mf_sip_schedules: [],
+  });
+  const ids = (t: string) => db.tables[t].map((r) => r.id);
+  const listed = [{ scheme_name: "Alpha Fund", trade_date: "2026-09-10", units: 50, amount: 6000 }];
+
+  db = new FakeSupabase(tables());
+  check("delete: import with a sale is refused, sale listed once", await remove("sales"), { status: 409, json: { error: IMPORT_HAS_SALES_MESSAGE, sells: listed } });
+  check("delete: a sale only in the ledger counts too", (await remove("ledger-only")).status, 409);
+  check("delete: refusing writes nothing", [db.writes.length, JSON.stringify(db.tables) === JSON.stringify(tables())], [0, true]);
+  check("delete: another user's import isn't found", (await remove("other")).status, 404);
+  check("delete: import without sales", await remove("buys"), { status: 200, json: { deleted_holdings: 1, deleted_sip_schedules: 0 } });
+  check("delete: only its own rows are gone", [ids("mf_cas_imports"), ids("mf_holdings"), ids("mf_transactions"), ids("mf_sell_transactions")], [["sales", "ledger-only", "other"], ["h2"], ["t2", "t3"], ["s1"]]);
+
+  db = new FakeSupabase(tables());
+  db.handle = ((real) => async (url: URL, init?: RequestInit) =>
+    url.pathname.endsWith("/mf_sell_transactions") ? Response.json({ message: "down" }, { status: 400 }) : real(url, init))(db.handle.bind(db));
+  check("delete: refused when sales can't be checked", [(await remove("buys")).status, db.writes.length], [500, 0]);
+}
+
+async function backfillTests() {
+  const { POST } = await import("@/app/api/mf/transactions/backfill/route");
+  db = new FakeSupabase({});
+  const res = await POST();
+  check("backfill: 410 Gone, database not called", [res.status, db.rpcs, db.writes], [410, [], []]);
+  check("backfill: no button in Settings", /backfill/i.test(readFileSync("src/app/settings/SettingsClient.tsx", "utf8")), false);
+}
+
 plannerTests();
 routeTests()
+  .then(deleteTests)
+  .then(backfillTests)
   .catch((err) => {
     failures++;
     console.log("FAIL  route tests threw:", err);

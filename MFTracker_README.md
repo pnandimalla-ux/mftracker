@@ -272,7 +272,8 @@ Set in Vercel → Settings → Environment Variables AND in local `.env.local`.
 | `/api/mf/import/coin` | POST | Parse Coin CSV — returns preview, no DB write |
 | `/api/mf/import/coin/confirm` | POST | Confirm import — bulk inserts into mf_holdings |
 | `/api/mf/import/cas` | POST | Parse CAMS CAS PDF import |
-| `/api/mf/import/[id]` | DELETE | Delete an import record and its associated holdings |
+| `/api/mf/import/[id]` | DELETE | Delete an import record and its associated holdings. 409 with the list of sales if it recorded any: deleting would remove the sale record without restoring the units |
+| `/api/mf/transactions/backfill` | POST | Retired — returns 410. Imports write the ledger; don't run `backfill_mf_transactions()` (migration_009), it would record part-sold purchases twice |
 
 ### NAV
 | Route | Method | Description |
