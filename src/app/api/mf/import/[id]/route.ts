@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { createServiceClient } from "@/lib/supabase/service";
-import { IMPORT_HAS_SALES_MESSAGE, loadImportSells } from "@/lib/importSells";
+import { loadImportLocks } from "@/lib/importLocks";
 
 // Deletes an import batch. mf_holdings.import_id is ON DELETE CASCADE
 // (migration_006), so deleting the mf_cas_imports row automatically removes
@@ -10,7 +10,8 @@ import { IMPORT_HAS_SALES_MESSAGE, loadImportSells } from "@/lib/importSells";
 // per this project's RLS convention, so it's verified with the regular
 // client (SELECT is allowed) but deleted with the service client.
 //
-// An import that recorded a sale can't be deleted (see src/lib/importSells.ts).
+// An import that recorded a sale, or a purchase that was later sold, can't be
+// deleted (see src/lib/importLocks.ts).
 //
 // A SIP schedule isn't tied to any one import_id (it's a standalone
 // recurring plan, not a lot), so it never cascade-deletes on its own —
@@ -46,9 +47,9 @@ export async function DELETE(
     }
 
     const serviceClient = createServiceClient();
-    const sells = (await loadImportSells(serviceClient, user.id, params.id))[params.id] ?? [];
-    if (sells.length > 0) {
-      return NextResponse.json({ error: IMPORT_HAS_SALES_MESSAGE, sells }, { status: 409 });
+    const lock = (await loadImportLocks(serviceClient, user.id))[params.id];
+    if (lock) {
+      return NextResponse.json({ error: lock.message, lock }, { status: 409 });
     }
 
     const { data: importedHoldings, count: deletedHoldingsCount } = await supabase

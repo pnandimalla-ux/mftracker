@@ -24,7 +24,7 @@ import type { SchemeConflict } from "@/lib/schemeConflicts";
 import type { MFCASImport, Owner, SIPFrequency } from "@/types/mf";
 import { CATEGORY_OPTIONS } from "@/lib/categoryOptions";
 import { detectCategory, type DetectCategoryResult } from "@/lib/analysis/fundCategoriser";
-import { IMPORT_HAS_SALES_MESSAGE, type ImportSell } from "@/lib/importSells";
+import type { ImportLock } from "@/lib/importLocks";
 import { mergeOrders, type FundPlan, type ImportMode } from "@/lib/importPlan";
 import { detectActiveSips, withCancelledSips, withPendingSips, type DetectedSip } from "@/lib/sipDetection";
 
@@ -238,12 +238,12 @@ export default function ImportClient({
   userEmail,
   initialImportHistory,
   initialPendingCounts = {},
-  importSells = {},
+  importLocks = {},
 }: {
   userEmail: string;
   initialImportHistory: MFCASImport[];
   initialPendingCounts?: Record<string, number>;
-  importSells?: Record<string, ImportSell[]>;
+  importLocks?: Record<string, ImportLock>;
 }) {
   const router = useRouter();
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -272,8 +272,8 @@ export default function ImportClient({
   const [importInfo, setImportInfo] = useState<string | null>(null);
   const [pendingOrders, setPendingOrders] = useState<PendingOrder[]>([]);
   const [cancelledOrders, setCancelledOrders] = useState<CancelledOrder[]>([]);
-  // An import the user tried to delete that has sales, and those sales.
-  const [undeletable, setUndeletable] = useState<{ name: string; sells: ImportSell[] } | null>(null);
+  // A locked import the user tried to delete, and why it's locked.
+  const [undeletable, setUndeletable] = useState<{ name: string; lock: ImportLock } | null>(null);
   const [historyToast, setHistoryToast] = useState<string | null>(null);
 
   // --- Step 4: active SIPs detected after import ---
@@ -604,9 +604,9 @@ export default function ImportClient({
     const ownerName = imp.owner === "praveen" ? "Praveen" : "Geetha";
     const lots = `${imp.rows_imported} lot${imp.rows_imported === 1 ? "" : "s"}`;
     const name = imp.filename ?? GENERIC_COIN_FILENAME;
-    const sells = importSells[importId] ?? [];
-    setUndeletable(sells.length > 0 ? { name, sells } : null);
-    if (sells.length > 0) return;
+    const lock = importLocks[importId];
+    setUndeletable(lock ? { name, lock } : null);
+    if (lock) return;
     if (
       !window.confirm(
         `Delete import '${name}' (${ownerName}, ${lots})? This removes its holdings, transactions and processing orders.`
@@ -618,8 +618,8 @@ export default function ImportClient({
     try {
       const res = await fetch(`/api/mf/import/${importId}`, { method: "DELETE" });
       const json = await res.json().catch(() => ({}));
-      if (res.status === 409 && Array.isArray(json.sells)) {
-        setUndeletable({ name, sells: json.sells });
+      if (res.status === 409 && json.lock) {
+        setUndeletable({ name, lock: json.lock });
         return;
       }
       if (!res.ok) throw new Error(json.error ?? "Failed to delete import");
@@ -1578,11 +1578,17 @@ export default function ImportClient({
                   Dismiss
                 </button>
               </div>
-              <p className="mt-1">{IMPORT_HAS_SALES_MESSAGE}</p>
+              <p className="mt-1">{undeletable.lock.message}</p>
               <ul className="mt-1.5 space-y-0.5">
-                {undeletable.sells.map((s, i) => (
+                {undeletable.lock.sales.map((s, i) => (
                   <li key={i}>
                     • {s.scheme_name} — {formatUnits(s.units)} units sold on {s.trade_date} for {formatMoney(s.amount)}
+                  </li>
+                ))}
+                {undeletable.lock.purchases.map((p, i) => (
+                  <li key={i}>
+                    • {p.scheme_name} — {formatUnits(p.units)} units bought on {p.trade_date};{" "}
+                    {p.sales.map((s) => `${formatUnits(s.units)} sold on ${s.trade_date} for ${formatMoney(s.amount)}`).join(", ")}
                   </li>
                 ))}
               </ul>
@@ -1612,7 +1618,7 @@ export default function ImportClient({
                     const sharedUpload = sharedUploadIds.has(imp.id);
                     const genericName = imp.filename === GENERIC_COIN_FILENAME;
                     const pendingCount = initialPendingCounts[imp.id] ?? 0;
-                    const sellCount = importSells[imp.id]?.length ?? 0;
+                    const lock = importLocks[imp.id];
                     return (
                     <tr key={imp.id} className="border-b border-slate-100 last:border-0">
                       <td
@@ -1678,11 +1684,11 @@ export default function ImportClient({
                           type="button"
                           onClick={() => handleDeleteImport(imp)}
                           disabled={deletingImportId === imp.id}
-                          aria-label={sellCount > 0 ? "Why this import can't be deleted" : "Delete import"}
-                          title={sellCount > 0 ? "Can't be deleted: includes sales" : "Delete import and all its holdings"}
+                          aria-label={lock ? "Why this import can't be deleted" : "Delete import"}
+                          title={lock ? `Can't be deleted: ${lock.sales.length > 0 ? "includes sales" : "purchases were later sold"}` : "Delete import and all its holdings"}
                           className="rounded-md px-1.5 py-1 text-slate-400 transition hover:bg-red-50 hover:text-red-600 disabled:cursor-not-allowed disabled:opacity-60"
                         >
-                          {deletingImportId === imp.id ? "…" : sellCount > 0 ? "🔒" : "🗑"}
+                          {deletingImportId === imp.id ? "…" : lock ? "🔒" : "🗑"}
                         </button>
                       </td>
                     </tr>

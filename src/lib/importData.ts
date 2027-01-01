@@ -38,6 +38,7 @@ function toOrder(r: Record<string, unknown>): LedgerOrder {
     units: Number(r.units),
     amount: Number(r.amount),
     settlement_id: text(r.settlement_id),
+    import_id: text(r.import_id),
   };
 }
 

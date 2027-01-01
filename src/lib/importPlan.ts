@@ -24,6 +24,7 @@ export interface LedgerOrder {
   units: number;
   amount: number;
   settlement_id: string | null;
+  import_id?: string | null;
 }
 
 export interface CsvOrder {

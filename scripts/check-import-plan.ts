@@ -7,7 +7,7 @@ process.env.SUPABASE_SERVICE_ROLE_KEY = "test";
 import { readFileSync } from "node:fs";
 import { createClient as createSupabaseClient } from "@supabase/supabase-js";
 import { withRealCodes } from "@/lib/importData";
-import { IMPORT_HAS_SALES_MESSAGE } from "@/lib/importSells";
+import { HAS_SALES_MESSAGE, LATER_SOLD_MESSAGE } from "@/lib/importLocks";
 import { mergeOrders, planHasChanges, planImport, type CsvFund, type FundPlan, type ImportMode, type SavedState } from "@/lib/importPlan";
 import { parseCoinCsv } from "@/lib/parsers/coinCsvParser";
 
@@ -265,11 +265,12 @@ async function deleteTests() {
   };
   const row = (id: string, import_id: string, extra = {}) => ({ id, import_id, user_id: "u", owner: "geetha", scheme_code: "1", scheme_name: "Alpha Fund", ...extra });
   const sale = { trade_date: "2026-09-10", units: 50, amount: 6000, settlement_id: "s" };
+  const beta = { scheme_code: "2", scheme_name: "Beta Fund", as_on_date: "2026-08-03" };
   const tables = () => ({
     mf_cas_imports: [{ id: "buys", user_id: "u" }, { id: "sales", user_id: "u" }, { id: "ledger-only", user_id: "u" }, { id: "other", user_id: "someone" }],
-    mf_holdings: [row("h1", "buys"), row("h2", "sales")],
+    mf_holdings: [row("h1", "buys", beta), row("h2", "sales", { as_on_date: "2026-08-03" })],
     mf_transactions: [
-      row("t1", "buys", { transaction_type: "BUY" }),
+      row("t1", "buys", { transaction_type: "BUY", trade_date: "2026-08-03", ...beta }),
       row("t2", "sales", { transaction_type: "SELL", ...sale }),
       row("t3", "ledger-only", { transaction_type: "SELL", ...sale }),
     ],
@@ -280,17 +281,69 @@ async function deleteTests() {
   const listed = [{ scheme_name: "Alpha Fund", trade_date: "2026-09-10", units: 50, amount: 6000 }];
 
   db = new FakeSupabase(tables());
-  check("delete: import with a sale is refused, sale listed once", await remove("sales"), { status: 409, json: { error: IMPORT_HAS_SALES_MESSAGE, sells: listed } });
+  check("delete: import with a sale is refused, sale listed once", await remove("sales"), { status: 409, json: { error: HAS_SALES_MESSAGE, lock: { message: HAS_SALES_MESSAGE, sales: listed, purchases: [] } } });
   check("delete: a sale only in the ledger counts too", (await remove("ledger-only")).status, 409);
   check("delete: refusing writes nothing", [db.writes.length, JSON.stringify(db.tables) === JSON.stringify(tables())], [0, true]);
   check("delete: another user's import isn't found", (await remove("other")).status, 404);
   check("delete: import without sales", await remove("buys"), { status: 200, json: { deleted_holdings: 1, deleted_sip_schedules: 0 } });
   check("delete: only its own rows are gone", [ids("mf_cas_imports"), ids("mf_holdings"), ids("mf_transactions"), ids("mf_sell_transactions")], [["sales", "ledger-only", "other"], ["h2"], ["t2", "t3"], ["s1"]]);
 
-  db = new FakeSupabase(tables());
-  db.handle = ((real) => async (url: URL, init?: RequestInit) =>
-    url.pathname.endsWith("/mf_sell_transactions") ? Response.json({ message: "down" }, { status: 400 }) : real(url, init))(db.handle.bind(db));
-  check("delete: refused when sales can't be checked", [(await remove("buys")).status, db.writes.length], [500, 0]);
+  for (const table of ["mf_holdings", "mf_transactions", "mf_sell_transactions"]) {
+    db = new FakeSupabase(tables());
+    db.handle = ((real) => async (url: URL, init?: RequestInit) =>
+      url.pathname.endsWith(`/${table}`) ? Response.json({ message: "down" }, { status: 400 }) : real(url, init))(db.handle.bind(db));
+    check(`delete: nothing deleted when ${table} can't be read`, [(await remove("buys")).status, db.writes.length], [500, 0]);
+  }
+
+  // Purchases later sold, the sale being in another import
+  const quant = { scheme_code: "153426", scheme_name: "Quant Arbitrage" };
+  const bought = (import_id: string, trade_date: string, extra = {}) =>
+    row(`t-${import_id}`, import_id, { ...quant, transaction_type: "BUY", trade_date, units: 45367.724, amount: 500000, settlement_id: "2627088", ...extra });
+  const lot = (import_id: string, as_on_date: string, extra = {}) =>
+    row(`h-${import_id}`, import_id, { ...quant, as_on_date, units: 20367.724, invested_amount: 224473.72, settlement_id: "2627088", ...extra });
+  const sold = { ...quant, trade_date: "2026-09-09", units: 25000, amount: 277004.73, settlement_id: "2026170" };
+  const start = (holdings: Record<string, unknown>[], transactions: Record<string, unknown>[]) => {
+    db = new FakeSupabase({
+      mf_cas_imports: ["aug", "sep", "late", "praveen"].map((id) => ({ id, user_id: "u" })),
+      mf_holdings: holdings,
+      mf_transactions: [...transactions, row("t-sep", "sep", { ...sold, transaction_type: "SELL" })],
+      mf_sell_transactions: [row("s-sep", "sep", sold)],
+      mf_sip_schedules: [],
+    });
+  };
+  const listedSale = { scheme_name: "Quant Arbitrage", trade_date: "2026-09-09", units: 25000, amount: 277004.73 };
+  const lock = {
+    message: LATER_SOLD_MESSAGE,
+    sales: [],
+    purchases: [{ scheme_name: "Quant Arbitrage", trade_date: "2026-08-07", units: 45367.724, sales: [listedSale] }],
+  };
+
+  start([lot("aug", "2026-08-07")], [bought("aug", "2026-08-07")]);
+  check("locks: Quant Arbitrage purchase is refused, with fund, date and sale", await remove("aug"), { status: 409, json: { error: LATER_SOLD_MESSAGE, lock } });
+  check("locks: refusing writes nothing", db.writes.length, 0);
+  start([], [bought("aug", "2026-08-07")]);
+  check("locks: a fully sold lot is refused", (await remove("aug")).status, 409);
+  start([lot("aug", "2026-08-07")], []);
+  check("locks: a held lot missing from the ledger is refused", (await remove("aug")).status, 409);
+  start([], [bought("aug", "2026-09-09")]);
+  check("locks: a purchase on the day of the sale is refused", (await remove("aug")).status, 409);
+  start([lot("aug", "2026-08-07")], [bought("aug", "2026-08-07", { scheme_code: "manual-1" })]);
+  db.tables.mf_holdings[0].import_id = null;
+  check("locks: a manual-* ledger purchase is refused", (await remove("aug")).status, 409);
+  start([], [bought("aug", "2026-08-07")]);
+  db.tables.mf_sell_transactions[0].import_id = null;
+  db.tables.mf_transactions = db.tables.mf_transactions.filter((t) => t.transaction_type === "BUY");
+  check("locks: a sale not tied to an import counts", (await remove("aug")).status, 409);
+  start([], [...Array.from({ length: 1000 }, (_, i) => row(`f${i}`, "late", { ...beta, transaction_type: "BUY", trade_date: "2026-08-03" })), bought("aug", "2026-08-07")]);
+  check("locks: purchases past the 1,000-row limit are seen", (await remove("aug")).status, 409);
+
+  const p = { owner: "praveen" };
+  start([lot("aug", "2026-08-07"), lot("praveen", "2026-08-07", p)], [bought("aug", "2026-08-07"), bought("praveen", "2026-08-07", p)]);
+  check("locks: the other owner's same fund is deleted", [(await remove("praveen")).status, ids("mf_holdings")], [200, ["h-aug"]]);
+  start([lot("late", "2026-09-10")], [bought("late", "2026-09-10")]);
+  check("locks: a purchase after the sale is deleted", [(await remove("late")).status, ids("mf_transactions")], [200, ["t-sep"]]);
+  start([lot("late", "2026-08-03", beta)], [bought("late", "2026-08-03", beta)]);
+  check("locks: an import with no sold funds is deleted", await remove("late"), { status: 200, json: { deleted_holdings: 1, deleted_sip_schedules: 0 } });
 }
 
 async function backfillTests() {
