@@ -8,6 +8,9 @@ export const FAKE_SUPABASE_URL = "http://supabase.test";
 export class FakeSupabase {
   writes: { method: string; table: string; body: unknown }[] = [];
   failWrites = false;
+  // Refuses writes this returns true for.
+  refuse: (method: string, table: string, body: unknown) => boolean = () => false;
+  private nextId = 1;
   constructor(public tables: Record<string, Row[]>) {}
 
   private test(row: Row, column: string, condition: string): boolean {
@@ -18,7 +21,8 @@ export class FakeSupabase {
     if (op === "is" && arg === "null") return value === null || value === undefined;
     if (op === "in") return arg.slice(1, -1).split(",").map((v) => v.replace(/^"|"$/g, "")).includes(String(value));
     if (value === null || value === undefined) return false;
-    if (op === "eq") return String(value) === arg;
+    if (op === "eq") return typeof value === "number" ? value === Number(arg) : String(value) === arg;
+    if (op === "gte") return String(value) >= arg;
     if (op === "lte") return typeof value === "number" ? value <= Number(arg) : String(value) <= arg;
     throw new Error(`fakeSupabase: unsupported filter ${column}=${condition}`);
   }
@@ -29,20 +33,33 @@ export class FakeSupabase {
     const method = init.method ?? "GET";
     const headers = new Headers(init.headers);
     const rows = (this.tables[table] ??= []);
+    const wantsOne = (headers.get("accept") ?? "").includes("pgrst.object");
+    const returned = (result: Row[], status: number) =>
+      (headers.get("prefer") ?? "").includes("return=representation")
+        ? Response.json(wantsOne ? result[0] : result, { status })
+        : new Response(null, { status: status === 200 ? 204 : status });
     const body = init.body ? JSON.parse(String(init.body)) : null;
     if (method !== "GET") {
       this.writes.push({ method, table, body });
-      if (this.failWrites) return Response.json({ message: "write refused" }, { status: 500 });
+      if (this.failWrites || this.refuse(method, table, body)) return Response.json({ message: "write refused" }, { status: 500 });
     }
 
     if (method === "POST") {
       const prefer = headers.get("prefer") ?? "";
+      const added: Row[] = [];
       for (const row of (Array.isArray(body) ? body : [body]) as Row[]) {
-        const existing = prefer.includes("resolution=") && rows.find((r) => r.scheme_code === row.scheme_code);
-        if (!existing) rows.push({ ...row });
-        else if (prefer.includes("merge-duplicates")) Object.assign(existing, row);
+        const key = url.searchParams.get("on_conflict") ?? (table === "mf_nav_cache" ? "scheme_code" : "id");
+        const existing =
+          prefer.includes("resolution=") &&
+          rows.find((r) => key.split(",").every((k) => r[k] === row[k] && row[k] !== undefined));
+        if (!existing) {
+          // mf_nav_cache is the one table keyed by something other than id.
+          const stored: Row = table === "mf_nav_cache" ? { ...row } : { id: `new-${this.nextId++}`, ...row };
+          rows.push(stored);
+          added.push(stored);
+        } else if (prefer.includes("merge-duplicates")) Object.assign(existing, row);
       }
-      return new Response(null, { status: 201 });
+      return returned(added, 201);
     }
 
     let matched = rows;
@@ -59,12 +76,17 @@ export class FakeSupabase {
     });
     if (method === "PATCH") {
       matched.forEach((row) => Object.assign(row, body));
-      return new Response(null, { status: 204 });
+      return returned(matched, 200);
+    }
+    if (method === "DELETE") {
+      const gone = new Set(matched);
+      this.tables[table] = rows.filter((row) => !gone.has(row));
+      return returned(matched, 200);
     }
     if (method !== "GET") throw new Error(`fakeSupabase: unsupported method ${method}`);
     const offset = Number(url.searchParams.get("offset") ?? 0);
     const page = matched.slice(offset, offset + Number(url.searchParams.get("limit") ?? 1000));
-    if ((headers.get("accept") ?? "").includes("pgrst.object")) {
+    if (wantsOne) {
       return page.length === 1
         ? Response.json(page[0])
         : Response.json({ code: "PGRST116", message: "not one row", details: `${page.length} rows` }, { status: 406 });

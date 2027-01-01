@@ -24,6 +24,7 @@ import type { SchemeConflict } from "@/lib/schemeConflicts";
 import type { MFCASImport, Owner, SIPFrequency } from "@/types/mf";
 import { CATEGORY_OPTIONS } from "@/lib/categoryOptions";
 import { detectCategory, type DetectCategoryResult } from "@/lib/analysis/fundCategoriser";
+import { mergeOrders, type FundPlan, type ImportMode } from "@/lib/importPlan";
 import { detectActiveSips, withCancelledSips, withPendingSips, type DetectedSip } from "@/lib/sipDetection";
 
 type ConfidenceLevel = "high" | "medium" | "low";
@@ -58,14 +59,13 @@ interface PreviewFund extends CoinFund {
   expanded: boolean;
 }
 
-interface DuplicateInfo {
-  scheme_name: string;
-  owner: Owner;
-  scheme_code: string | null;
-  existing_lot_count: number;
-}
+type ImportPlans = Record<ImportMode, FundPlan[]>;
 
-type DuplicateAction = "skip" | "add_lots" | "replace";
+const IMPORT_MODES: [ImportMode, string][] = [
+  ["add_lots", "Add new lots — import purchases and sales that aren't saved yet"],
+  ["skip", "Skip — leave funds I already hold unchanged, only import new funds"],
+  ["replace", "Replace — rebuild each fund from this file (needs its full history)"],
+];
 
 function ordinalSuffix(n: number): string {
   const v = n % 100;
@@ -92,6 +92,93 @@ function ConfidenceBadge({ level }: { level: ConfidenceLevel }) {
     <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${styles[level]}`}>
       {level[0].toUpperCase() + level.slice(1)}
     </span>
+  );
+}
+
+function formatUnits(n: number) {
+  return n.toLocaleString("en-IN", { maximumFractionDigits: 3 });
+}
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+// What an import does to each fund's units, and which lots each sale reduces.
+function ImportPlanTable({ plans, mode }: { plans: FundPlan[]; mode: ImportMode }) {
+  const changed = plans.filter((p) => p.blocked || p.warning || p.sells_ignored > 0 || p.inserts.length + p.sells.length > 0);
+  const unchanged = plans.length - changed.length;
+  return (
+    <div className="mt-4 rounded-lg border border-slate-200">
+      <p className="px-3 py-2.5 text-sm font-medium text-slate-700">What this import will change</p>
+      {changed.length > 0 && (
+        <div className="overflow-x-auto border-t border-slate-100">
+          <table className="w-full text-left text-xs">
+            <thead>
+              <tr className="text-slate-500">
+                <th className="px-3 py-1.5 font-medium">Fund</th>
+                <th className="px-3 py-1.5 text-right font-medium">Units now</th>
+                <th className="px-3 py-1.5 text-right font-medium">Bought</th>
+                <th className="px-3 py-1.5 text-right font-medium">Sold</th>
+                <th className="px-3 py-1.5 text-right font-medium">Units after</th>
+              </tr>
+            </thead>
+            <tbody>
+              {changed.map((p) => (
+                <tr
+                  key={`${p.owner}-${p.isin}`}
+                  className={`border-t border-slate-100 align-top ${p.blocked ? "bg-red-50" : ""}`}
+                >
+                  <td className="px-3 py-1.5">
+                    <p className={p.blocked ? "font-medium text-red-800" : "text-slate-700"}>
+                      {p.scheme_name}{" "}
+                      <span className={p.blocked ? "text-red-600" : "text-slate-400"}>
+                        ({p.owner === "praveen" ? "Praveen" : "Geetha"})
+                      </span>
+                    </p>
+                    {p.blocked && <p className="mt-0.5 text-red-700">Not imported: {p.blocked}.</p>}
+                    {!p.blocked && p.warning && <p className="mt-0.5 text-amber-700">{p.warning}.</p>}
+                    {mode === "replace" && !p.blocked && p.units_before > 0 && (
+                      <p className="mt-0.5 text-slate-500">Current lots removed, then rebuilt from this file.</p>
+                    )}
+                    {p.sells_ignored > 0 && (
+                      <p className="mt-0.5 text-amber-700">
+                        Already held, so left unchanged: {plural(p.sells_ignored, "new sale")} ignored.
+                      </p>
+                    )}
+                    {p.sells.map(({ sell, reductions }, i) => (
+                      <p key={i} className="mt-0.5 text-slate-500">
+                        Sale {sell.trade_date}, {formatUnits(sell.units)} units:{" "}
+                        {reductions
+                          .map(
+                            (r) =>
+                              `${formatUnits(r.units)} from the ${r.trade_date} lot (${
+                                r.units_left === 0 ? "fully sold" : `${formatUnits(r.units_left)} left`
+                              })`
+                          )
+                          .join(", ")}
+                      </p>
+                    ))}
+                  </td>
+                  <td className="px-3 py-1.5 text-right tabular-nums text-slate-600">{formatUnits(p.units_before)}</td>
+                  <td className="px-3 py-1.5 text-right tabular-nums text-slate-600">
+                    {p.units_bought > 0 ? formatUnits(p.units_bought) : "—"}
+                  </td>
+                  <td className="px-3 py-1.5 text-right tabular-nums text-slate-600">
+                    {p.units_sold > 0 ? formatUnits(p.units_sold) : "—"}
+                  </td>
+                  <td className="px-3 py-1.5 text-right font-medium tabular-nums text-slate-800">
+                    {formatUnits(p.units_after)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {unchanged > 0 && (
+        <p className="border-t border-slate-100 px-3 py-2 text-xs text-slate-500">
+          {changed.length > 0 ? `${plural(unchanged, "other fund")}: no change.` : "Nothing new: every fund stays as it is."}
+        </p>
+      )}
+    </div>
   );
 }
 
@@ -171,11 +258,10 @@ export default function ImportClient({
   const [sellTransactions, setSellTransactions] = useState<SellRow[]>([]);
   const [parseErrorRows, setParseErrorRows] = useState<string[]>([]);
   const [etfsOpen, setEtfsOpen] = useState(false);
-  const [sellsOpen, setSellsOpen] = useState(false);
-  const [duplicates, setDuplicates] = useState<DuplicateInfo[]>([]);
+  const [plans, setPlans] = useState<ImportPlans | null>(null);
   const [conflicts, setConflicts] = useState<SchemeConflict[]>([]);
   const [unresolvedFunds, setUnresolvedFunds] = useState<UnresolvedFund[]>([]);
-  const [duplicateAction, setDuplicateAction] = useState<DuplicateAction>("skip");
+  const [duplicateAction, setDuplicateAction] = useState<ImportMode>("add_lots");
   const [importHistory, setImportHistory] = useState<MFCASImport[]>(initialImportHistory);
   const [deletingImportId, setDeletingImportId] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
@@ -326,7 +412,7 @@ export default function ImportClient({
     setPendingOrders([]);
     setCancelledOrders([]);
     setParseErrorRows([]);
-    setDuplicates([]);
+    setPlans(null);
     setConflicts([]);
     setUnresolvedFunds([]);
     setParseError(null);
@@ -351,31 +437,24 @@ export default function ImportClient({
 
   // Merges per-file parse results (a fund held in both accounts often shows
   // up as two separate exports, or the same export uploaded alongside an
-  // older one) by isin + owner, summing lots rather than overwriting them.
+  // older one) by isin + owner. An order listed in several files counts once.
   const mergeCoinResults = (results: CoinParseResult[]): CoinParseResult => {
-    const fundMap = new Map<string, CoinFund>();
-    for (const result of results) {
-      for (const fund of result.funds) {
-        const key = `${fund.isin}::${fund.owner}`;
-        const existing = fundMap.get(key);
-        if (!existing) {
-          fundMap.set(key, { ...fund, lots: [...fund.lots] });
-          continue;
-        }
-        existing.lots = [...existing.lots, ...fund.lots].sort((a, b) =>
-          a.trade_date.localeCompare(b.trade_date)
-        );
-        existing.total_invested += fund.total_invested;
-        existing.total_units += fund.total_units;
-        existing.avg_nav = existing.total_units > 0 ? existing.total_invested / existing.total_units : 0;
-        existing.fully_exited = existing.fully_exited || fund.fully_exited;
-        existing.adjusted_for_sell = existing.adjusted_for_sell || fund.adjusted_for_sell;
-        existing.sell_txn_count = (existing.sell_txn_count ?? 0) + (fund.sell_txn_count ?? 0);
-        existing.sell_units_excess = (existing.sell_units_excess ?? 0) + (fund.sell_units_excess ?? 0);
-      }
+    const fundMap = new Map<string, CoinFund[]>();
+    for (const fund of results.flatMap((r) => r.funds)) {
+      const key = `${fund.isin}::${fund.owner}`;
+      fundMap.set(key, [...(fundMap.get(key) ?? []), fund]);
     }
+    const funds = Array.from(fundMap.values()).map((copies) => {
+      const lots = mergeOrders(copies.map((f) => f.lots));
+      const total_invested = lots.reduce((s, l) => s + l.amount, 0);
+      const total_units = lots.reduce((s, l) => s + l.units, 0);
+      return { ...copies[0], lots, total_invested, total_units, avg_nav: total_invested / total_units };
+    });
 
-    const funds = Array.from(fundMap.values());
+    const sellKeys = Array.from(new Set(results.flatMap((r) => r.sell_transactions).map((s) => `${s.isin}::${s.owner}`)));
+    const sell_transactions = sellKeys.flatMap((key) =>
+      mergeOrders(results.map((r) => r.sell_transactions.filter((s) => `${s.isin}::${s.owner}` === key)))
+    );
 
     // The same PROCESSING order can appear in two overlapping exports.
     const pendingMap = new Map<string, PendingOrder>();
@@ -386,7 +465,7 @@ export default function ImportClient({
     return {
       funds,
       excluded_etfs: results.flatMap((r) => r.excluded_etfs),
-      sell_transactions: results.flatMap((r) => r.sell_transactions),
+      sell_transactions,
       pending_orders: Array.from(pendingMap.values()).sort((a, b) => a.trade_date.localeCompare(b.trade_date)),
       cancelled_orders: results.flatMap((r) => r.cancelled_orders ?? []),
       unresolved_funds: Array.from(
@@ -415,7 +494,7 @@ export default function ImportClient({
     setPendingOrders([]);
     setCancelledOrders([]);
     setParseErrorRows([]);
-    setDuplicates([]);
+    setPlans(null);
     setConflicts([]);
     setUnresolvedFunds([]);
     setShowSipStep(false);
@@ -437,8 +516,10 @@ export default function ImportClient({
       );
 
       const merged = mergeCoinResults(results);
-      if (merged.funds.length === 0 && merged.pending_orders.length === 0) {
-        setParseError("No importable purchase lots were found in the uploaded file(s).");
+      const hasOrders =
+        merged.funds.length > 0 || merged.sell_transactions.length > 0 || merged.pending_orders.length > 0;
+      if (!hasOrders) {
+        setParseError("No importable orders were found in the uploaded file(s).");
       }
       setPreviewFunds(
         merged.funds.map((f, i) => ({
@@ -455,7 +536,7 @@ export default function ImportClient({
       setParseErrorRows(merged.errors);
       setUnresolvedFunds(merged.unresolved_funds);
 
-      if (merged.funds.length > 0 || merged.pending_orders.length > 0) {
+      if (hasOrders) {
         const dupRes = await fetch("/api/mf/import/coin/confirm", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -469,7 +550,6 @@ export default function ImportClient({
               category: f.category,
               amc: f.amc,
               lots: f.lots,
-              fully_exited: f.fully_exited,
             })),
             sells: merged.sell_transactions,
             pending_orders: merged.pending_orders,
@@ -477,10 +557,13 @@ export default function ImportClient({
         });
         if (dupRes.ok) {
           const dupJson = await dupRes.json();
-          setDuplicates(Array.isArray(dupJson.duplicates) ? dupJson.duplicates : []);
+          setPlans(dupJson.plans ?? null);
           setConflicts(Array.isArray(dupJson.conflicts) ? dupJson.conflicts : []);
         } else {
-          setParseError("Couldn't compare this file with your saved funds. Parse it again before importing.");
+          const dupJson = await dupRes.json().catch(() => ({}));
+          setParseError(
+            `Couldn't compare this file with your saved funds${dupJson.error ? ` (${dupJson.error})` : ""}. Parse it again before importing.`
+          );
         }
       }
     } catch (err) {
@@ -540,73 +623,41 @@ export default function ImportClient({
     }
   };
 
-  const isDuplicateFund = (f: PreviewFund) =>
-    !!f.scheme_code && duplicates.some((d) => d.owner === f.owner && d.scheme_code === f.scheme_code);
-
-  interface SellsAppliedRow {
-    key: string;
-    scheme_name: string;
-    owner: Owner;
-    units_sold: number;
-    status: "fully_exited" | "netted_in_csv" | "applied_to_db";
-  }
-
-  // Summarizes, per fund, what SELL rows in this CSV did to it — netted
-  // against a same-CSV buy (fully or partially) or, when the fund had no
-  // BUY rows here at all, queued to reduce existing DB holdings on confirm.
-  const sellsAppliedRows: SellsAppliedRow[] = (() => {
-    const rows = new Map<string, SellsAppliedRow>();
-
-    for (const fund of previewFunds) {
-      if (!fund.fully_exited && !fund.adjusted_for_sell) continue;
-      const key = `${fund.isin}::${fund.owner}`;
-      const units_sold = sellTransactions
-        .filter((s) => s.isin === fund.isin && s.owner === fund.owner && s.matched_in_csv)
-        .reduce((sum, s) => sum + s.units, 0);
-      rows.set(key, {
-        key,
-        scheme_name: fund.scheme_name,
-        owner: fund.owner,
-        units_sold,
-        status: fund.fully_exited ? "fully_exited" : "netted_in_csv",
-      });
-    }
-
-    for (const s of sellTransactions) {
-      if (s.matched_in_csv) continue;
-      const key = `${s.isin}::${s.owner}`;
-      const existing = rows.get(key);
-      if (existing) {
-        existing.units_sold += s.units;
-      } else {
-        rows.set(key, {
-          key,
-          scheme_name: s.scheme_name,
-          owner: s.owner,
-          units_sold: s.units,
-          status: "applied_to_db",
-        });
-      }
-    }
-
-    return Array.from(rows.values());
-  })();
-
   // Already saved under a different scheme code — can't be imported.
   const isBlocked = (f: { isin: string; owner: Owner }) =>
     conflicts.some((c) => c.isin === f.isin && c.owner === f.owner);
+  // A fund whose checkbox is off. One with only sales in the file has none.
+  const isDeselected = (f: { isin: string; owner: Owner }) =>
+    previewFunds.some((p) => p.isin === f.isin && p.owner === f.owner && !p.selected);
   const selectedFunds = previewFunds.filter((f) => f.selected && !isBlocked(f));
+  const selectedSells = sellTransactions.filter((s) => !isBlocked(s) && !isDeselected(s));
+  const currentPlans = (plans?.[duplicateAction] ?? []).filter((p) => {
+    const fund = { isin: p.isin, owner: p.owner as Owner };
+    return !isBlocked(fund) && !isDeselected(fund);
+  });
+  const planFor = (f: { isin: string; owner: Owner }) =>
+    currentPlans.find((p) => p.isin === f.isin && p.owner === f.owner);
+  const heldFunds = currentPlans.filter((p) => p.units_before > 0).length;
+  const newLots = currentPlans.reduce((n, p) => n + p.inserts.length, 0);
+  const newSales = currentPlans.reduce((n, p) => n + p.sells.length, 0);
+  // A fund this file leaves with no units needs no SIP schedule.
+  const stillHeld = (f: PreviewFund) => {
+    const plan = planFor(f);
+    return !plan || !!plan.blocked || plan.units_after > 0;
+  };
   const sortedImportHistory = [...importHistory].sort((a, b) => b.imported_at.localeCompare(a.imported_at));
   const sharedUploadIds = sameUploadIds(importHistory);
   // Pending orders follow their fund's checkbox when the fund is in the
   // preview; a fund with only PROCESSING rows has no checkbox and is kept.
   const selectedPending = pendingOrders.filter(
-    (p) => !isBlocked(p) && !previewFunds.some((f) => f.isin === p.isin && f.owner === p.owner && !f.selected)
+    (p) => !isBlocked(p) && !isDeselected(p)
   );
   const pendingTotal = selectedPending.reduce((sum, p) => sum + p.amount, 0);
-  const canConfirm = selectedFunds.length > 0 || selectedPending.length > 0 || cancelledOrders.length > 0;
+  // Without plans the file hasn't been compared with what's saved.
+  const canConfirm =
+    plans !== null &&
+    (selectedFunds.length > 0 || selectedSells.length > 0 || selectedPending.length > 0 || cancelledOrders.length > 0);
   const selectedTotal = selectedFunds.reduce((sum, f) => sum + f.total_invested, 0);
-  const selectedLots = selectedFunds.reduce((sum, f) => sum + f.lots.length, 0);
 
   const foundTotalInvested = previewFunds.reduce((s, f) => s + f.total_invested, 0);
   const foundTotalLots = previewFunds.reduce((s, f) => s + f.lots.length, 0);
@@ -618,7 +669,6 @@ export default function ImportClient({
   // SIP / lumpsum split of the lots found, so a misread order is visible
   // before importing. Follows the per-lot SIP / Lumpsum toggle.
   const foundLots = previewFunds
-    .filter((f) => !f.fully_exited)
     .flatMap((f) => f.lots.map((lot, i) => ({ key: `${f.key}-${i}`, fund: f, lot })));
   const foundSips = foundLots.filter(({ lot }) => lot.lot_type === "sip");
   const foundLumpsums = foundLots
@@ -646,11 +696,8 @@ export default function ImportClient({
             category: f.category,
             amc: f.amc,
             lots: f.lots,
-            fully_exited: f.fully_exited,
-            sell_txn_count: f.sell_txn_count ?? 0,
-            sell_units_excess: f.sell_units_excess ?? 0,
           })),
-          sells: sellTransactions.filter((s) => !isBlocked(s)),
+          sells: selectedSells,
           pending_orders: selectedPending,
           cancelled_orders: cancelledOrders,
         }),
@@ -666,7 +713,7 @@ export default function ImportClient({
       }
       if (nothingNew) {
         setImportInfo("All lots were already imported — reviewing SIP schedules");
-        const detected = detectActiveSips(withCancelledSips(withPendingSips(selectedFunds, selectedPending), cancelledOrders));
+        const detected = detectActiveSips(withCancelledSips(withPendingSips(selectedFunds.filter(stillHeld), selectedPending), cancelledOrders));
         if (detected.length > 0) {
           setSipCandidates(detected);
           setSipSelected(Object.fromEntries(detected.map((d) => [d.key, true])));
@@ -676,10 +723,19 @@ export default function ImportClient({
         }
         return;
       }
+      const problems: string[] = [
+        ...(Array.isArray(json.blocked) ? json.blocked : []).map(
+          (b: { owner: string; scheme_name: string; reason: string }) =>
+            `${b.scheme_name} (${b.owner === "praveen" ? "Praveen" : "Geetha"}) wasn't imported: ${b.reason}`
+        ),
+        ...(Array.isArray(json.errors) ? json.errors : []),
+      ];
+      if (problems.length > 0) setParseError(problems.join("\n"));
       const extras = [
         json.sells_applied > 0 ? `${json.sells_applied} sell${json.sells_applied === 1 ? "" : "s"} applied` : null,
         json.funds_exited > 0 ? `${json.funds_exited} fund${json.funds_exited === 1 ? "" : "s"} fully exited` : null,
         json.lots_reduced > 0 ? `${json.lots_reduced} lot${json.lots_reduced === 1 ? "" : "s"} reduced` : null,
+        json.sells_ignored > 0 ? `${plural(json.sells_ignored, "sale")} ignored` : null,
         json.pending_saved > 0
           ? `${json.pending_saved} processing order${json.pending_saved === 1 ? "" : "s"} saved`
           : null,
@@ -691,12 +747,12 @@ export default function ImportClient({
           : "No new lots";
       setImportSuccess(lotsPart + (extras.length > 0 ? ` · ${extras.join(" · ")}` : ""));
 
-      const detected = detectActiveSips(withCancelledSips(withPendingSips(selectedFunds, selectedPending), cancelledOrders));
+      const detected = detectActiveSips(withCancelledSips(withPendingSips(selectedFunds.filter(stillHeld), selectedPending), cancelledOrders));
       if (detected.length > 0) {
         setSipCandidates(detected);
         setSipSelected(Object.fromEntries(detected.map((d) => [d.key, true])));
         setShowSipStep(true);
-      } else {
+      } else if (problems.length === 0) {
         setTimeout(() => {
           router.push("/dashboard");
         }, 2000);
@@ -1067,14 +1123,15 @@ export default function ImportClient({
             )}
 
             {parseError && (
-              <p className="mt-3 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600">
+              <p className="mt-3 whitespace-pre-line rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600">
                 {parseError}
               </p>
             )}
 
             {importSuccess && (
               <p className="mt-3 rounded-lg bg-green-50 px-3 py-2 text-sm text-green-700">
-                {importSuccess} — redirecting to dashboard…
+                {importSuccess}
+                {!parseError && !showSipStep && " — redirecting to dashboard…"}
               </p>
             )}
 
@@ -1603,7 +1660,7 @@ export default function ImportClient({
         </div>
 
         {/* Preview & confirm — full width */}
-        {(previewFunds.length > 0 || pendingOrders.length > 0) && (
+        {(previewFunds.length > 0 || sellTransactions.length > 0 || pendingOrders.length > 0) && (
           <div className="mt-6 rounded-xl border border-slate-200 bg-white p-5">
             <h3 className="mb-1 text-base font-semibold text-slate-800">
               Found {previewFunds.length} mutual fund{previewFunds.length === 1 ? "" : "s"} · {foundTotalLots} purchase
@@ -1670,29 +1727,16 @@ export default function ImportClient({
               </div>
             )}
 
-            {duplicates.length > 0 && (
-              <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3">
-                <p className="text-sm font-semibold text-amber-800">
-                  ⚠️ {duplicates.length} fund{duplicates.length === 1 ? "" : "s"} already exist in MFTracker:
+            {plans && (
+              <fieldset className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-3">
+                <legend className="sr-only">How to import</legend>
+                <p className="text-xs font-medium text-slate-700">
+                  {heldFunds > 0 ? `You already hold ${plural(heldFunds, "fund")} in this file. ` : ""}How should it be
+                  imported?
                 </p>
-                <ul className="mt-1.5 space-y-0.5 text-xs text-amber-700">
-                  {duplicates.map((d, i) => (
-                    <li key={i}>
-                      • {d.scheme_name} ({d.owner === "praveen" ? "Praveen" : "Geetha"}) — {d.existing_lot_count} existing lot
-                      {d.existing_lot_count === 1 ? "" : "s"}
-                    </li>
-                  ))}
-                </ul>
-                <p className="mt-3 text-xs font-medium text-amber-800">What would you like to do?</p>
                 <div className="mt-1.5 space-y-1.5">
-                  {(
-                    [
-                      ["skip", "Skip duplicates (only import new funds)"],
-                      ["add_lots", "Add as additional lots (if these are new purchases)"],
-                      ["replace", "Replace existing data (delete old, import fresh)"],
-                    ] as [DuplicateAction, string][]
-                  ).map(([value, label]) => (
-                    <label key={value} className="flex items-center gap-2 text-xs text-amber-800">
+                  {IMPORT_MODES.map(([value, label]) => (
+                    <label key={value} className="flex items-center gap-2 text-xs text-slate-700">
                       <input
                         type="radio"
                         name="duplicate_action"
@@ -1703,9 +1747,12 @@ export default function ImportClient({
                     </label>
                   ))}
                 </div>
-              </div>
+              </fieldset>
             )}
 
+            {currentPlans.length > 0 && <ImportPlanTable plans={currentPlans} mode={duplicateAction} />}
+
+            {previewFunds.length > 0 && (
             <div className="mt-4 overflow-x-auto rounded-lg border border-slate-200">
               <table className="w-full text-left text-sm">
                 <thead>
@@ -1729,12 +1776,12 @@ export default function ImportClient({
                   </tr>
                 </thead>
                 <tbody>
-                  {previewFunds.filter((f) => !f.fully_exited).map((f) => (
+                  {previewFunds.map((f) => (
                     <>
                       <tr
                         key={f.key}
                         className={`border-b border-slate-100 last:border-0 ${
-                          isBlocked(f) ? "bg-red-50" : isDuplicateFund(f) ? "bg-amber-50" : ""
+                          isBlocked(f) || planFor(f)?.blocked ? "bg-red-50" : ""
                         }`}
                       >
                         <td className="px-3 py-2">
@@ -1748,16 +1795,7 @@ export default function ImportClient({
                         </td>
                         <td className="px-3 py-2 text-slate-800">
                           <div className="flex items-center gap-1.5">
-                            {isDuplicateFund(f) && <span title="Already in MFTracker">⚠️</span>}
                             <span className="truncate">{f.scheme_name}</span>
-                            {f.adjusted_for_sell && (
-                              <span
-                                title="Position netted against SELL rows in this CSV"
-                                className="shrink-0 rounded-full bg-slate-200 px-1.5 py-0.5 text-[10px] font-medium text-slate-600"
-                              >
-                                Adjusted for sells
-                              </span>
-                            )}
                           </div>
                           {!f.scheme_code && (
                             <p className="mt-0.5 text-xs text-amber-700">Scheme code not verified</p>
@@ -1858,6 +1896,7 @@ export default function ImportClient({
                 </tbody>
               </table>
             </div>
+            )}
 
             {foundLumpsums.length > 0 && (
               <div className="mt-4 rounded-lg border border-violet-200">
@@ -1888,9 +1927,6 @@ export default function ImportClient({
                           <td className="whitespace-nowrap px-3 py-1.5 text-slate-600">{lot.trade_date}</td>
                           <td className="px-3 py-1.5 text-slate-700">
                             {fund.scheme_name}
-                            {fund.adjusted_for_sell && (
-                              <span className="text-slate-400"> (balance left after sells)</span>
-                            )}
                             {isBlocked(fund)
                               ? " (fund blocked — not imported)"
                               : !fund.selected && " (fund deselected — not imported)"}
@@ -1916,64 +1952,6 @@ export default function ImportClient({
                 {parseErrorRows.length} row{parseErrorRows.length === 1 ? "" : "s"} could not be parsed and were
                 skipped.
               </p>
-            )}
-
-            {sellsAppliedRows.length > 0 && (
-              <div className="mt-4 rounded-lg border border-slate-200">
-                <button
-                  type="button"
-                  onClick={() => setSellsOpen((v) => !v)}
-                  className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm font-medium text-slate-700"
-                >
-                  <span>{sellsOpen ? "▼" : "▶"}</span>
-                  💸 Sells applied — {sellsAppliedRows.length} fund{sellsAppliedRows.length === 1 ? "" : "s"} affected
-                  by SELL transactions
-                </button>
-                {sellsOpen && (
-                  <div className="overflow-x-auto border-t border-slate-100">
-                    <table className="w-full text-left text-xs">
-                      <thead>
-                        <tr className="text-slate-500">
-                          <th className="px-3 py-1.5 font-medium">Fund</th>
-                          <th className="px-3 py-1.5 font-medium">Owner</th>
-                          <th className="px-3 py-1.5 font-medium">Units sold</th>
-                          <th className="px-3 py-1.5 font-medium">Effect</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {sellsAppliedRows.map((row) => (
-                          <tr key={row.key} className="border-t border-slate-100">
-                            <td className="px-3 py-1.5 text-slate-700">{row.scheme_name}</td>
-                            <td className="px-3 py-1.5">
-                              <span
-                                className={`inline-flex h-5 w-5 items-center justify-center rounded-full text-[10px] font-semibold ${
-                                  row.owner === "praveen" ? "bg-blue-100 text-blue-700" : "bg-amber-100 text-amber-700"
-                                }`}
-                              >
-                                {row.owner === "praveen" ? "P" : "G"}
-                              </span>
-                            </td>
-                            <td className="px-3 py-1.5 text-slate-600">
-                              {row.units_sold.toLocaleString("en-IN", { maximumFractionDigits: 4 })}
-                            </td>
-                            <td className="px-3 py-1.5">
-                              {row.status === "fully_exited" ? (
-                                <span className="font-medium text-red-600">
-                                  Fully Exited — holdings will be removed
-                                </span>
-                              ) : row.status === "netted_in_csv" ? (
-                                <span className="text-slate-600">Netted within this CSV</span>
-                              ) : (
-                                <span className="text-slate-600">Will reduce existing DB holdings</span>
-                              )}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
             )}
 
             {pendingOrders.length > 0 && (
@@ -2069,9 +2047,11 @@ export default function ImportClient({
               >
                 {confirming
                   ? "Importing…"
-                  : selectedFunds.length === 0
-                    ? `Save ${selectedPending.length} processing order${selectedPending.length === 1 ? "" : "s"} →`
-                    : `Import ${selectedFunds.length} fund${selectedFunds.length === 1 ? "" : "s"} (${selectedLots} lot${selectedLots === 1 ? "" : "s"})${selectedPending.length > 0 ? ` + ${selectedPending.length} processing` : ""} →`}
+                  : newLots + newSales > 0
+                    ? `Import ${[newLots > 0 && plural(newLots, "new lot"), newSales > 0 && plural(newSales, "sale")].filter(Boolean).join(" + ")}${selectedPending.length > 0 ? ` + ${selectedPending.length} processing` : ""} →`
+                    : selectedPending.length > 0
+                      ? `Save ${plural(selectedPending.length, "processing order")} →`
+                      : "Nothing new — review SIPs →"}
               </button>
             </div>
           </div>

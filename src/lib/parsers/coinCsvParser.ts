@@ -16,14 +16,16 @@ export interface CoinLot {
   lot_type: LotType;
   transactionType: "BUY" | "SELL";
   // Where the order was placed: the normalised tag, or "untagged". SIP
-  // detection runs separately per source. Absent on the synthetic lot that
-  // stands in for a position netted against sells.
-  sip_source?: string;
+  // detection runs separately per source.
+  sip_source: string;
   // The CSV's own tag / ordered_at, saved as evidence for the lot type.
   order_tag: string | null;
   ordered_at: string | null;
 }
 
+// A fund with at least one COMPLETE purchase, and those purchases as placed.
+// Totals are what was bought: sales are listed in `sell_transactions` and
+// applied by src/lib/importPlan.ts.
 export interface CoinFund {
   isin: string;
   scheme_name: string;
@@ -37,22 +39,6 @@ export interface CoinFund {
   avg_nav: number;
   folio_number: string;
   lots: CoinLot[];
-  // True when this fund's net position (buys minus sells, within this CSV)
-  // is <= 0 — nothing to import, existing holdings should be removed.
-  fully_exited: boolean;
-  // True when SELL rows in this CSV reduced (but did not zero out) this
-  // fund's position — `lots` is a single synthetic lot representing what's
-  // left, not the raw purchase history.
-  adjusted_for_sell: boolean;
-  // Number of raw SELL rows netted into this fund's position, for display /
-  // response counts. Undefined/0 when there were no sells for this fund.
-  sell_txn_count?: number;
-  // Only set when fully_exited: how many units this CSV's sells exceeded
-  // this CSV's own buys by. This CSV alone can't tell whether that excess
-  // came out of pre-existing (already-imported) holdings — the confirm
-  // route applies it against existing mf_holdings via FIFO when this fund
-  // turns out to be a duplicate being appended to ("add_lots").
-  sell_units_excess?: number;
 }
 
 export interface ExcludedRow {
@@ -61,12 +47,7 @@ export interface ExcludedRow {
   reason: string;
 }
 
-// A SELL row whose fund has NO buy rows in this same CSV — it can't be
-// netted at parse time, so the confirm route applies it against existing
-// mf_holdings rows (FIFO) instead. `matched_in_csv` is kept on the type for
-// clarity at call sites even though only `false` rows ever reach this array
-// (see parseCoinCsv below) — sells that netted against a same-CSV buy are
-// folded into the owning CoinFund instead of appearing here.
+// One COMPLETE SELL order.
 export interface SellRow {
   scheme_name: string;
   isin: string;
@@ -76,7 +57,6 @@ export interface SellRow {
   amount: number;
   units: number;
   settlement_id: string;
-  matched_in_csv: boolean;
 }
 
 // A BUY order Coin hasn't settled yet (status PROCESSING, units/nav = 0).
@@ -276,12 +256,11 @@ interface TransactionRow {
   ordered_at: string | null;
 }
 
-// Parses a Zerodha Coin "Order History" CSV export. Only COMPLETE orders
-// become lots; PROCESSING BUY orders are returned separately as
-// `pending_orders` (never in funds[] or totals). BUY rows become purchase lots; SELL rows reduce the position —
-// netted against same-CSV buys where possible (see the grouping pass below),
-// otherwise reported in `sell_transactions` for the confirm route to apply
-// against existing mf_holdings rows.
+// Parses a Zerodha Coin "Order History" CSV export. Every COMPLETE BUY becomes
+// its own lot and every COMPLETE SELL is listed in `sell_transactions`; what
+// they do to saved holdings is decided later (src/lib/importPlan.ts).
+// PROCESSING BUY orders are returned separately as `pending_orders`, never in
+// funds[] or totals.
 export async function parseCoinCsv(csvText: string): Promise<CoinParseResult> {
   const errors: string[] = [];
 
@@ -443,33 +422,35 @@ export async function parseCoinCsv(csvText: string): Promise<CoinParseResult> {
     const buys = groupRows.filter((r) => r.transactionType === "BUY");
     const sells = groupRows.filter((r) => r.transactionType === "SELL");
 
-    if (buys.length === 0) {
-      // No BUY rows for this fund in this CSV — these SELLs can't be netted
-      // here. The confirm route applies them against existing mf_holdings.
-      for (const s of sells) {
-        sell_transactions.push({
-          scheme_name: cleanedName,
-          isin,
-          scheme_code,
-          owner,
-          trade_date: s.trade_date,
-          amount: s.amount,
-          units: s.units,
-          settlement_id: s.settlement_id,
-          matched_in_csv: false,
-        });
-      }
-      continue;
+    for (const s of sells) {
+      sell_transactions.push({
+        scheme_name: cleanedName,
+        isin,
+        scheme_code,
+        owner,
+        trade_date: s.trade_date,
+        amount: s.amount,
+        units: s.units,
+        settlement_id: s.settlement_id,
+      });
     }
+    if (buys.length === 0) continue;
 
-    const total_buy_units = buys.reduce((s, r) => s + r.units, 0);
-    const total_buy_amount = buys.reduce((s, r) => s + r.amount, 0);
-    const avg_nav = total_buy_units > 0 ? total_buy_amount / total_buy_units : 0;
-
-    if (sells.length === 0) {
-      // No sells at all for this fund — unchanged behavior: import every
-      // buy row as its own lot.
-      const lots: CoinLot[] = buys
+    const total_units = buys.reduce((s, r) => s + r.units, 0);
+    const total_invested = buys.reduce((s, r) => s + r.amount, 0);
+    funds.push({
+      isin,
+      scheme_name: cleanedName,
+      scheme_code,
+      owner,
+      category,
+      category_confidence,
+      amc,
+      total_invested,
+      total_units,
+      avg_nav: total_invested / total_units,
+      folio_number: first.folio_number,
+      lots: buys
         .map((r) => ({
           trade_date: r.trade_date,
           amount: r.amount,
@@ -483,100 +464,7 @@ export async function parseCoinCsv(csvText: string): Promise<CoinParseResult> {
           order_tag: r.order_tag,
           ordered_at: r.ordered_at,
         }))
-        .sort((a, b) => a.trade_date.localeCompare(b.trade_date));
-
-      funds.push({
-        isin,
-        scheme_name: cleanedName,
-        scheme_code,
-        owner,
-        category,
-        category_confidence,
-        amc,
-        total_invested: total_buy_amount,
-        total_units: total_buy_units,
-        avg_nav,
-        folio_number: first.folio_number,
-        lots,
-        fully_exited: false,
-        adjusted_for_sell: false,
-      });
-      continue;
-    }
-
-    // Buys AND sells for the same fund in this CSV — net them before import
-    // rather than importing raw buy lots that overstate the current position.
-    for (const s of sells) {
-      sell_transactions.push({
-        scheme_name: cleanedName,
-        isin,
-        scheme_code,
-        owner,
-        trade_date: s.trade_date,
-        amount: s.amount,
-        units: s.units,
-        settlement_id: s.settlement_id,
-        matched_in_csv: true,
-      });
-    }
-
-    const total_sell_units = sells.reduce((s, r) => s + r.units, 0);
-    const net_units = total_buy_units - total_sell_units;
-
-    if (net_units <= 0) {
-      funds.push({
-        isin,
-        scheme_name: cleanedName,
-        scheme_code,
-        owner,
-        category,
-        category_confidence,
-        amc,
-        total_invested: 0,
-        total_units: 0,
-        avg_nav,
-        folio_number: first.folio_number,
-        lots: [],
-        fully_exited: true,
-        adjusted_for_sell: false,
-        sell_txn_count: sells.length,
-        sell_units_excess: -net_units,
-      });
-      continue;
-    }
-
-    const remaining_invested = net_units * avg_nav;
-    const lastTradeDate = buys.map((r) => r.trade_date).sort().at(-1) ?? first.trade_date;
-
-    const syntheticLot: CoinLot = {
-      trade_date: lastTradeDate,
-      amount: remaining_invested,
-      units: net_units,
-      nav: avg_nav,
-      settlement_id: "",
-      exchange_order_id: "",
-      lot_type: "lumpsum",
-      transactionType: "BUY",
-      order_tag: null,
-      ordered_at: null,
-    };
-
-    funds.push({
-      isin,
-      scheme_name: cleanedName,
-      scheme_code,
-      owner,
-      category,
-      category_confidence,
-      amc,
-      total_invested: remaining_invested,
-      total_units: net_units,
-      avg_nav,
-      folio_number: first.folio_number,
-      lots: [syntheticLot],
-      fully_exited: false,
-      adjusted_for_sell: true,
-      sell_txn_count: sells.length,
+        .sort((a, b) => a.trade_date.localeCompare(b.trade_date)),
     });
   }
 

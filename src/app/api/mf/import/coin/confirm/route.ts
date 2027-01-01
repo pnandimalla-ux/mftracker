@@ -1,17 +1,27 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { createServiceClient } from "@/lib/supabase/service";
-import { fetchSchemeIsin, fetchSchemeMeta, refreshNavCache, sameFundName } from "@/lib/mfapi";
+import { fetchSchemeMeta, refreshNavCache } from "@/lib/mfapi";
 import { syncNewFund } from "@/lib/peers/tier3Sync";
 import { isRealSchemeCode } from "@/lib/peers/peerSync";
 import { derivePeerGroup } from "@/lib/peers/peerGroup";
 import { CATEGORY_OPTIONS } from "@/lib/categoryOptions";
-import { findSchemeConflicts, type FundIdentity, type SavedFund } from "@/lib/schemeConflicts";
-import { PENDING_MATCH_DAYS, reconcilePending, type SettleEvidence } from "@/lib/pendingMatch";
+import {
+  loadSavedState,
+  resolveMissingSchemeCodes,
+  toCsvFunds,
+  withRealCodes,
+  type SavedLotRow,
+} from "@/lib/importData";
+import { planHasChanges, planImport, type FundPlan, type ImportMode } from "@/lib/importPlan";
+import { findSchemeConflicts } from "@/lib/schemeConflicts";
+import { PENDING_MATCH_DAYS, reconcilePending, type PendingRowLike, type SettleEvidence } from "@/lib/pendingMatch";
 
 export const maxDuration = 60;
 
-type DuplicateAction = "skip" | "add_lots" | "replace";
+// mfapi.in lookups at a time.
+const META_CONCURRENCY = 5;
+
 type Owner = "praveen" | "geetha";
 
 interface ConfirmLot {
@@ -19,7 +29,7 @@ interface ConfirmLot {
   amount: number;
   units: number;
   nav: number;
-  lot_type?: "sip" | "lumpsum" | "sell";
+  lot_type: "sip" | "lumpsum";
   settlement_id?: string;
   order_tag?: string | null;
   ordered_at?: string | null;
@@ -33,22 +43,21 @@ interface ConfirmFund {
   category: string;
   amc: string | null;
   lots: ConfirmLot[];
-  fully_exited: boolean;
-  sell_txn_count: number;
-  sell_units_excess: number;
 }
 
-interface RawConfirmSell {
-  isin?: unknown;
-  scheme_code?: unknown;
-  scheme_name?: unknown;
-  owner?: unknown;
-  trade_date?: unknown;
-  amount?: unknown;
-  units?: unknown;
-  settlement_id?: unknown;
-  matched_in_csv?: unknown;
+interface ConfirmSell {
+  isin: string;
+  scheme_code: string | null;
+  scheme_name: string;
+  owner: Owner;
+  trade_date: string;
+  amount: number;
+  units: number;
+  settlement_id: string | null;
 }
+
+type Plan = FundPlan<ConfirmLot, ConfirmSell>;
+type ServiceClient = ReturnType<typeof createServiceClient>;
 
 interface PendingOrderInput {
   isin: string;
@@ -86,6 +95,61 @@ function shiftIsoDays(iso: string, days: number): string {
 
 function textOrNull(raw: unknown): string | null {
   return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+}
+
+function parseOwner(raw: unknown): Owner | null {
+  return raw === "praveen" || raw === "geetha" ? raw : null;
+}
+
+// Null if any order in it is unusable: importing the rest would leave a hole
+// in the fund's history.
+function parseFund(raw: Record<string, unknown>): ConfirmFund | null {
+  const owner = parseOwner(raw?.owner);
+  const schemeName = textOrNull(raw?.scheme_name);
+  const category = textOrNull(raw?.category);
+  if (!owner || !schemeName || !category || !CATEGORY_OPTIONS.includes(category)) return null;
+  if (!Array.isArray(raw.lots) || raw.lots.length === 0) return null;
+  const lots: ConfirmLot[] = [];
+  for (const l of raw.lots as Record<string, unknown>[]) {
+    const [amount, units, nav] = [Number(l?.amount), Number(l?.units), Number(l?.nav)];
+    if (!(amount > 0) || !(units > 0) || !(nav > 0) || !ISO_DATE_RE.test(String(l.trade_date))) return null;
+    lots.push({
+      trade_date: String(l.trade_date),
+      amount,
+      units,
+      nav,
+      lot_type: l.lot_type === "sip" ? "sip" : "lumpsum",
+      settlement_id: textOrNull(l.settlement_id) ?? "",
+      order_tag: textOrNull(l.order_tag),
+      ordered_at: textOrNull(l.ordered_at),
+    });
+  }
+  return {
+    isin: textOrNull(raw.isin) ?? "",
+    scheme_code: textOrNull(raw.scheme_code),
+    scheme_name: schemeName,
+    owner,
+    category,
+    amc: textOrNull(raw.amc),
+    lots,
+  };
+}
+
+function parseSell(raw: Record<string, unknown>): ConfirmSell | null {
+  const owner = parseOwner(raw?.owner);
+  const schemeName = textOrNull(raw?.scheme_name);
+  const [amount, units] = [Number(raw?.amount), Number(raw?.units)];
+  if (!owner || !schemeName || !(units > 0) || !(amount >= 0) || !ISO_DATE_RE.test(String(raw.trade_date))) return null;
+  return {
+    isin: textOrNull(raw.isin) ?? "",
+    scheme_code: textOrNull(raw.scheme_code),
+    scheme_name: schemeName,
+    owner,
+    trade_date: String(raw.trade_date),
+    amount,
+    units,
+    settlement_id: textOrNull(raw.settlement_id),
+  };
 }
 
 function parsePendingOrders(raw: unknown): PendingOrderInput[] {
@@ -141,27 +205,30 @@ interface PendingPlan {
   remainingExistingAmount: number;
 }
 
-// Works out (read-only) which existing pending orders have settled or been
-// cancelled, and which incoming PROCESSING orders are genuinely new. Writes
-// happen later, once the import is known to proceed. If mf_pending_orders
-// doesn't exist yet (migration_010 not run) the whole feature is skipped so
-// regular imports keep working.
-async function planPendingOrders(
-  serviceClient: ReturnType<typeof createServiceClient>,
-  userId: string,
-  funds: ConfirmFund[],
-  incoming: PendingOrderInput[],
-  cancelled: CancelledOrderInput[]
-): Promise<PendingPlan> {
-  const disabled: PendingPlan = { enabled: false, clearIds: [], newPending: [], remainingExistingAmount: 0 };
+interface SavedPending extends PendingRowLike {
+  id: string;
+}
 
+interface PendingState {
+  existing: SavedPending[];
+  holdingsEvidence: SettleEvidence[];
+}
+
+// Saved pending orders, and the saved lots that may show they've settled.
+// If mf_pending_orders doesn't exist yet (migration_010 not run) the whole
+// feature is skipped so regular imports keep working.
+async function loadPendingState(
+  serviceClient: ServiceClient,
+  userId: string,
+  incoming: PendingOrderInput[]
+): Promise<PendingState | null> {
   const { data: existingRaw, error: existingError } = await serviceClient
     .from("mf_pending_orders")
     .select("id, owner, isin, scheme_code, amount, trade_date, lot_type")
     .eq("user_id", userId);
   if (existingError) {
     console.error("mf_pending_orders unavailable — skipping pending orders (run migration_010?):", existingError.message);
-    return disabled;
+    return null;
   }
   const existing = (existingRaw ?? []).map((r) => ({
     id: r.id as string,
@@ -172,30 +239,6 @@ async function planPendingOrders(
     trade_date: String(r.trade_date).slice(0, 10),
     lot_type: r.lot_type as string,
   }));
-
-  if (existing.length === 0 && incoming.length === 0) {
-    return { enabled: true, clearIds: [], newPending: [], remainingExistingAmount: 0 };
-  }
-
-  // (a) Every COMPLETE BUY lot in this request — inserted or skipped as an
-  // already-imported duplicate — plus every FAILED / CANCELLED order.
-  const csvEvidence: SettleEvidence[] = [];
-  for (const f of funds) {
-    for (const lot of f.lots) {
-      csvEvidence.push({
-        owner: f.owner,
-        scheme_code: f.scheme_code,
-        isin: f.isin || null,
-        amount: Number(lot.amount),
-        trade_date: lot.trade_date,
-        lot_type: lot.lot_type ?? null,
-        order_tag: textOrNull(lot.order_tag),
-      });
-    }
-  }
-  for (const c of cancelled) {
-    csvEvidence.push({ owner: c.owner, scheme_code: null, isin: c.isin, amount: c.amount, trade_date: c.trade_date, lot_type: c.lot_type, order_tag: c.order_tag });
-  }
 
   // (c) COMPLETE lots already in mf_holdings — an order that settled in an
   // earlier import must not linger as pending.
@@ -222,65 +265,51 @@ async function planPendingOrders(
     }
   }
 
+  return { existing, holdingsEvidence };
+}
+
+// Works out which saved pending orders have settled or been cancelled, and
+// which incoming PROCESSING orders are genuinely new. `funds` must leave out
+// any fund that isn't imported, or its settled orders would vanish from both
+// places.
+function planPendingOrders(
+  state: PendingState | null,
+  funds: ConfirmFund[],
+  incoming: PendingOrderInput[],
+  cancelled: CancelledOrderInput[]
+): PendingPlan {
+  if (!state) return { enabled: false, clearIds: [], newPending: [], remainingExistingAmount: 0 };
+
+  // (a) Every COMPLETE BUY lot in this request — inserted or skipped as an
+  // already-imported duplicate — plus every FAILED / CANCELLED order.
+  const csvEvidence: SettleEvidence[] = [];
+  for (const f of funds) {
+    for (const lot of f.lots) {
+      csvEvidence.push({
+        owner: f.owner,
+        scheme_code: f.scheme_code,
+        isin: f.isin || null,
+        amount: Number(lot.amount),
+        trade_date: lot.trade_date,
+        lot_type: lot.lot_type ?? null,
+        order_tag: textOrNull(lot.order_tag),
+      });
+    }
+  }
+  for (const c of cancelled) {
+    csvEvidence.push({ owner: c.owner, scheme_code: null, isin: c.isin, amount: c.amount, trade_date: c.trade_date, lot_type: c.lot_type, order_tag: c.order_tag });
+  }
+
   // (b) Incoming PROCESSING orders, minus any already settled / cancelled
   // and any already stored, come back as newPending.
-  const { settled, newPending } = reconcilePending(existing, incoming, csvEvidence, holdingsEvidence);
-  const clearIds = settled.map((p) => p.id);
-  const clearSet = new Set(clearIds);
-  const remaining = existing.filter((p) => !clearSet.has(p.id));
-
+  const { settled, newPending } = reconcilePending(state.existing, incoming, csvEvidence, state.holdingsEvidence);
+  const clearSet = new Set(settled.map((p) => p.id));
   return {
     enabled: true,
-    clearIds,
+    clearIds: Array.from(clearSet),
     newPending,
-    remainingExistingAmount: remaining.reduce((sum, p) => sum + p.amount, 0),
+    remainingExistingAmount: state.existing.filter((p) => !clearSet.has(p.id)).reduce((sum, p) => sum + p.amount, 0),
   };
-}
-
-// Identity of one SELL order. Settlement ID alone isn't unique — Coin gives
-// a whole day's orders the same settlement ID — so date + units are part of
-// the key too.
-function sellKey(s: {
-  owner: string;
-  scheme_code: string | null;
-  settlement_id: string | null;
-  trade_date: string;
-  units: number;
-}): string {
-  return `${s.owner}:${s.scheme_code ?? ""}:${s.settlement_id ?? ""}:${s.trade_date.slice(0, 10)}:${s.units.toFixed(4)}`;
-}
-
-interface SellGroup {
-  owner: Owner;
-  scheme_code: string;
-  scheme_name: string;
-  total_units: number;
-}
-
-// Same fund + same owner already present in mf_holdings, keyed by scheme_code
-// when known (a manual-* placeholder code can never collide with a real one).
-async function findDuplicates(
-  supabase: ReturnType<typeof createClient>,
-  userId: string,
-  funds: ConfirmFund[]
-) {
-  const schemeCodes = Array.from(
-    new Set(funds.map((f) => f.scheme_code).filter((c): c is string => !!c))
-  );
-  if (schemeCodes.length === 0) return new Map<string, number>();
-
-  const { data } = await supabase
-    .from("mf_holdings")
-    .select("owner, scheme_code")
-    .eq("user_id", userId)
-    .in("scheme_code", schemeCodes);
-
-  const counts = new Map<string, number>();
-  for (const row of data ?? []) {
-    const key = `${row.owner}:${row.scheme_code}`;
-    counts.set(key, (counts.get(key) ?? 0) + 1);
-  }
-  return counts;
 }
 
 // Name of the uploaded CSV(s) as sent by the client ("a.csv, b.csv" for a
@@ -299,129 +328,122 @@ function cleanImportFilename(raw: unknown): string {
   return cleaned || DEFAULT_IMPORT_FILENAME;
 }
 
-const SAVED_PAGE_SIZE = 1000;
-
-// Distinct owner + name + code in mf_holdings. Throws if it can't be read in
-// full: the conflict check must not pass on partial data.
-async function loadSavedFunds(supabase: ReturnType<typeof createClient>, userId: string): Promise<SavedFund[]> {
-  const saved = new Map<string, SavedFund>();
-  for (let from = 0; ; from += SAVED_PAGE_SIZE) {
-    const { data, error } = await supabase
-      .from("mf_holdings")
-      .select("owner, scheme_code, scheme_name")
-      .eq("user_id", userId)
-      .order("id", { ascending: true })
-      .range(from, from + SAVED_PAGE_SIZE - 1);
-    if (error) throw new Error(`Failed to load saved funds: ${error.message}`);
-    for (const row of data ?? []) saved.set(`${row.owner}|${row.scheme_code}|${row.scheme_name}`, row as SavedFund);
-    if ((data ?? []).length < SAVED_PAGE_SIZE) return Array.from(saved.values());
-  }
+// What a fund's rows need beyond the order itself.
+interface FundDetails {
+  category: string;
+  amc: string | null;
+  mf_api_category: string | null;
+  peer_group: string | null;
 }
 
-// A fund the parser couldn't resolve arrives with scheme_code null. Minting a
-// fresh manual-* code for it on every import defeated the duplicate check, so
-// each re-upload re-inserted its lots. Reuse the code already saved for the
-// same fund name (either owner) — but only once mfapi.in confirms its ISIN;
-// otherwise this owner's existing manual-* code. Mutates the items in place.
-async function resolveMissingSchemeCodes(items: FundIdentity[], saved: SavedFund[], reuseManual: boolean) {
-  await Promise.all(
-    items
-      .filter((i) => !i.scheme_code)
-      .map(async (item) => {
-        const matches = saved.filter((s) => sameFundName(s.scheme_name, item.scheme_name));
-        const realCodes = Array.from(new Set(matches.map((s) => s.scheme_code).filter(isRealSchemeCode)));
-        for (const code of item.isin ? realCodes : []) {
-          if ((await fetchSchemeIsin(code)) === item.isin) {
-            item.scheme_code = code;
-            return;
-          }
-        }
-        if (!reuseManual) return;
-        item.scheme_code =
-          matches.find((s) => s.owner === item.owner && !isRealSchemeCode(s.scheme_code))?.scheme_code ?? null;
-      })
-  );
-}
-
-// Applies SELL rows that had no corresponding BUY row in this CSV against
-// existing mf_holdings — oldest lot first (FIFO). Uses the service client
-// since this bypasses the normal per-owner RLS write path (same convention
-// as the mf_cas_imports writes below).
-async function applySellsToExistingHoldings(
-  serviceClient: ReturnType<typeof createServiceClient>,
+// Carries out one fund's plan. There is no database transaction across these
+// calls, so each step queues its own undo: if a later one fails, the fund is
+// put back as it was. Sales are recorded last, once their lots are changed.
+// Returns an error message, or null if everything was written.
+async function writePlan(
+  client: ServiceClient,
   userId: string,
-  sellGroups: SellGroup[]
-) {
-  let lots_reduced = 0;
-  let funds_exited = 0;
+  plan: Plan,
+  details: FundDetails | undefined,
+  importId: string | null
+): Promise<string | null> {
+  const undo: (() => PromiseLike<{ error: { message: string } | null }>)[] = [];
+  const insertRows = async (table: string, rows: Record<string, unknown>[]) => {
+    if (rows.length === 0) return;
+    const { data, error } = await client.from(table).insert(rows).select("id");
+    if (error) throw new Error(`couldn't save to ${table}: ${error.message}`);
+    const ids = (data ?? []).map((r) => r.id as string);
+    undo.push(() => client.from(table).delete().in("id", ids));
+  };
+  const common = {
+    user_id: userId,
+    import_id: importId,
+    owner: plan.owner,
+    scheme_code: plan.scheme_code,
+    scheme_name: plan.scheme_name,
+  };
 
-  for (const group of sellGroups) {
-    const { data: existingLots, error: lotsError } = await serviceClient
-      .from("mf_holdings")
-      .select("id, units, invested_amount, as_on_date")
-      .eq("user_id", userId)
-      .eq("owner", group.owner)
-      .eq("scheme_code", group.scheme_code)
-      .order("as_on_date", { ascending: true });
-
-    if (lotsError) {
-      console.error(
-        `Failed to fetch existing lots for sell application (${group.owner}/${group.scheme_code}):`,
-        lotsError.message
-      );
-      continue;
+  try {
+    if (plan.inserts.length + plan.ledger_buys.length > 0 && !details) throw new Error("its details are missing");
+    await insertRows(
+      "mf_holdings",
+      plan.inserts.map(({ buy, units, invested_amount }) => ({
+        ...common,
+        ...details,
+        units,
+        avg_nav: buy.nav,
+        invested_amount,
+        as_on_date: buy.trade_date,
+        lot_type: buy.lot_type,
+        settlement_id: buy.settlement_id,
+        order_tag: buy.order_tag,
+        ordered_at: buy.ordered_at,
+      }))
+    );
+    // The ledger keeps each purchase as placed, whatever was sold since.
+    await insertRows(
+      "mf_transactions",
+      plan.ledger_buys.map((buy) => ({
+        ...common,
+        category: details?.category,
+        transaction_type: "BUY",
+        lot_type: buy.lot_type,
+        amount: buy.amount,
+        units: buy.units,
+        nav: buy.nav,
+        trade_date: buy.trade_date,
+        settlement_id: buy.settlement_id,
+        order_tag: buy.order_tag,
+        ordered_at: buy.ordered_at,
+      }))
+    );
+    for (const { lot, units, invested_amount } of plan.lot_changes) {
+      const row = (lot as SavedLotRow).row;
+      const lots = client.from("mf_holdings");
+      // Matching on the units read earlier catches a lot changed meanwhile.
+      const { data, error } = await (units > 0 ? lots.update({ units, invested_amount }) : lots.delete())
+        .eq("id", lot.id)
+        .eq("user_id", userId)
+        .eq("units", lot.units)
+        .select("id");
+      if (error) throw new Error(`couldn't change the lot of ${lot.as_on_date}: ${error.message}`);
+      if (data?.length !== 1) throw new Error(`the lot of ${lot.as_on_date} changed during the import`);
+      undo.push(() => client.from("mf_holdings").upsert(row));
     }
-    if (!existingLots || existingLots.length === 0) {
-      console.warn(
-        `No existing holdings found for ${group.owner}/${group.scheme_code} (${group.scheme_name}) — cannot apply sell of ${group.total_units} units`
-      );
-      continue;
+    const newSells = plan.sells.filter((s) => s.record).map((s) => s.sell);
+    const sellRow = (s: ConfirmSell) => ({
+      ...common,
+      units: s.units,
+      amount: s.amount,
+      trade_date: s.trade_date,
+      settlement_id: s.settlement_id,
+    });
+    await insertRows("mf_sell_transactions", newSells.map(sellRow));
+    await insertRows(
+      "mf_transactions",
+      newSells.map((s) => ({
+        ...sellRow(s),
+        category: null,
+        transaction_type: "SELL",
+        lot_type: null,
+        nav: s.amount / s.units,
+      }))
+    );
+    return null;
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    const failedUndos: string[] = [];
+    for (const step of undo.reverse()) {
+      const { error } = await step();
+      if (error) failedUndos.push(error.message);
     }
-
-    let remaining = group.total_units;
-    let deletedCount = 0;
-
-    for (const lot of existingLots) {
-      if (remaining <= 1e-6) break;
-      const lotUnits = Number(lot.units);
-
-      if (lotUnits <= remaining + 1e-9) {
-        const { error: delError } = await serviceClient.from("mf_holdings").delete().eq("id", lot.id);
-        if (!delError) {
-          deletedCount++;
-          remaining -= lotUnits;
-        } else {
-          console.error(`Failed to delete lot ${lot.id} during sell application:`, delError.message);
-        }
-      } else {
-        const invested = Number(lot.invested_amount);
-        const newUnits = lotUnits - remaining;
-        const newInvested = (newUnits / lotUnits) * invested;
-        const { error: updError } = await serviceClient
-          .from("mf_holdings")
-          .update({ units: newUnits, invested_amount: newInvested })
-          .eq("id", lot.id);
-        if (!updError) {
-          lots_reduced++;
-          remaining = 0;
-        } else {
-          console.error(`Failed to reduce lot ${lot.id} during sell application:`, updError.message);
-        }
-      }
-    }
-
-    if (remaining > 1e-6) {
-      console.warn(
-        `Sell of ${group.total_units} units for ${group.scheme_name} (${group.owner}) exceeds existing holdings (over-sell) — all ${existingLots.length} lot(s) removed`
-      );
-    }
-    if (deletedCount === existingLots.length) {
-      funds_exited++;
-    }
+    return failedUndos.length === 0
+      ? `${reason}. Nothing was changed for this fund.`
+      : `${reason}. It could NOT be put back fully (${failedUndos.join("; ")}) — check its lots before importing again.`;
   }
-
-  return { lots_reduced, funds_exited };
 }
+
+const ownerName = (owner: string) => (owner === "praveen" ? "Praveen" : "Geetha");
 
 export async function POST(request: Request) {
   try {
@@ -453,77 +475,56 @@ export async function POST(request: Request) {
     const importFilename = cleanImportFilename(filename);
     const validPending = parsePendingOrders(pending_orders);
     const validCancelled = parseCancelledOrders(cancelled_orders);
-    const hasPendingInput = validPending.length > 0 || validCancelled.length > 0;
 
-    const hasSells = Array.isArray(sells) && sells.length > 0;
-    const canBeEmpty = hasPendingInput || (!!check_only && hasSells);
-
-    if (!Array.isArray(funds) || (funds.length === 0 && !canBeEmpty)) {
+    if (!Array.isArray(funds) || (sells !== undefined && !Array.isArray(sells))) {
+      return NextResponse.json({ error: "Invalid funds or sells" }, { status: 400 });
+    }
+    const validFunds: ConfirmFund[] = [];
+    const validSells: ConfirmSell[] = [];
+    for (const raw of funds as Record<string, unknown>[]) {
+      const fund = parseFund(raw);
+      if (!fund) {
+        return NextResponse.json(
+          { error: `Nothing was imported: ${textOrNull(raw?.scheme_name) ?? "a fund"} has missing or invalid details` },
+          { status: 400 }
+        );
+      }
+      validFunds.push(fund);
+    }
+    for (const raw of (sells ?? []) as Record<string, unknown>[]) {
+      const sell = parseSell(raw);
+      if (!sell) {
+        return NextResponse.json(
+          { error: `Nothing was imported: a sale of ${textOrNull(raw?.scheme_name) ?? "a fund"} has missing or invalid details` },
+          { status: 400 }
+        );
+      }
+      validSells.push(sell);
+    }
+    if (validFunds.length === 0 && validSells.length === 0 && validPending.length === 0 && validCancelled.length === 0) {
       return NextResponse.json({ error: "At least one fund is required" }, { status: 400 });
     }
 
-    const validFunds: ConfirmFund[] = [];
-    for (const raw of funds as (ConfirmFund & {
-      fully_exited?: unknown;
-      sell_txn_count?: unknown;
-      sell_units_excess?: unknown;
-    })[]) {
-      const schemeName = typeof raw.scheme_name === "string" ? raw.scheme_name.trim() : "";
-      const category = typeof raw.category === "string" ? raw.category.trim() : "";
-      const owner = raw.owner === "praveen" || raw.owner === "geetha" ? raw.owner : null;
-      const fullyExited = raw.fully_exited === true;
-      const lots = Array.isArray(raw.lots)
-        ? raw.lots.filter((l) => l && Number(l.amount) > 0 && Number(l.units) > 0)
-        : [];
-
-      if (!schemeName || !owner || !CATEGORY_OPTIONS.includes(category)) {
-        continue;
-      }
-      // A fully-exited fund legitimately has zero lots (nothing to import) —
-      // any other fund with zero valid lots is just malformed input.
-      if (!fullyExited && lots.length === 0) {
-        continue;
-      }
-
-      validFunds.push({
-        isin: typeof raw.isin === "string" ? raw.isin : "",
-        scheme_code: typeof raw.scheme_code === "string" && raw.scheme_code.trim() ? raw.scheme_code.trim() : null,
-        scheme_name: schemeName,
-        owner,
-        category,
-        amc: typeof raw.amc === "string" && raw.amc.trim() ? raw.amc.trim() : null,
-        lots,
-        fully_exited: fullyExited,
-        sell_txn_count: typeof raw.sell_txn_count === "number" ? raw.sell_txn_count : 0,
-        sell_units_excess: typeof raw.sell_units_excess === "number" ? raw.sell_units_excess : 0,
-      });
-    }
-
-    if (validFunds.length === 0 && !canBeEmpty) {
-      return NextResponse.json({ error: "No valid funds to import" }, { status: 400 });
-    }
-
-    // Sells and pending orders are checked like funds: a sale of a fund saved
-    // under another code would be recorded without reducing anything.
-    const sellFunds = (hasSells ? (sells as RawConfirmSell[]) : []).filter(
-      (r) => r && (r.owner === "praveen" || r.owner === "geetha") && typeof r.scheme_name === "string"
-    ) as (RawConfirmSell & FundIdentity)[];
-    const savedFunds = await loadSavedFunds(supabase, user.id);
-    await resolveMissingSchemeCodes(validFunds, savedFunds, true);
-    await resolveMissingSchemeCodes([...validPending, ...sellFunds], savedFunds, false);
-    const conflicts = findSchemeConflicts([...validFunds, ...validPending, ...sellFunds], savedFunds);
-    const duplicateCounts = await findDuplicates(supabase, user.id, validFunds);
+    // Lots and sales are planned here from what's saved now; nothing the
+    // browser says about the outcome is used.
+    const serviceClient = createServiceClient();
+    const saved = await loadSavedState(serviceClient, user.id);
+    await resolveMissingSchemeCodes(validFunds, saved.lots, true);
+    await resolveMissingSchemeCodes([...validPending, ...validSells], saved.lots, false);
+    const conflicts = findSchemeConflicts([...validFunds, ...validPending, ...validSells], saved.lots);
+    const csvFunds = toCsvFunds(validFunds, validSells);
+    const planFrom = (state: typeof saved, mode: ImportMode): Plan[] =>
+      planImport(csvFunds, withRealCodes(state, validFunds), mode);
 
     if (check_only) {
-      const duplicates = validFunds
-        .filter((f) => !f.fully_exited && f.scheme_code && duplicateCounts.has(`${f.owner}:${f.scheme_code}`))
-        .map((f) => ({
-          scheme_name: f.scheme_name,
-          owner: f.owner,
-          scheme_code: f.scheme_code,
-          existing_lot_count: duplicateCounts.get(`${f.owner}:${f.scheme_code}`) ?? 0,
-        }));
-      return NextResponse.json({ duplicates, conflicts });
+      return NextResponse.json({
+        conflicts,
+        plans: {
+          skip: planFrom(saved, "skip"),
+          add_lots: planFrom(saved, "add_lots"),
+          replace: planFrom(saved, "replace"),
+        },
+      });
     }
 
     if (conflicts.length > 0) {
@@ -536,218 +537,59 @@ export async function POST(request: Request) {
       );
     }
 
-    const action: DuplicateAction =
-      duplicate_action === "add_lots" || duplicate_action === "replace" ? duplicate_action : "skip";
+    const mode: ImportMode = duplicate_action === "skip" || duplicate_action === "replace" ? duplicate_action : "add_lots";
 
-    // For "add_lots" duplicate funds, fetch their existing lots so we can
-    // filter out any incoming lot that's already in mf_holdings — otherwise
-    // a CSV date range that overlaps a prior import double-inserts those
-    // lots, inflating units and invested amounts.
-    const addLotsSchemeCodes = Array.from(
-      new Set(
-        validFunds
-          .filter((f) => {
-            const dupKey = f.scheme_code ? `${f.owner}:${f.scheme_code}` : null;
-            return action === "add_lots" && !!dupKey && duplicateCounts.has(dupKey);
-          })
-          .map((f) => f.scheme_code)
-          .filter((c): c is string => !!c)
-      )
-    );
-
-    const existingSettlementIds = new Set<string>();
-    const existingFallbackKeys = new Set<string>();
-    if (addLotsSchemeCodes.length > 0) {
-      const { data: existingLots } = await supabase
-        .from("mf_holdings")
-        .select("settlement_id, as_on_date, invested_amount, units, owner, scheme_code")
-        .eq("user_id", user.id)
-        .in("scheme_code", addLotsSchemeCodes);
-
-      for (const row of existingLots ?? []) {
-        const keyPrefix = `${row.owner}:${row.scheme_code}`;
-        const settlementId = typeof row.settlement_id === "string" ? row.settlement_id.trim() : "";
-        if (settlementId) {
-          existingSettlementIds.add(`${keyPrefix}:${settlementId}`);
-        } else {
-          existingFallbackKeys.add(`${keyPrefix}:${row.as_on_date}|${row.invested_amount}|${row.units}`);
-        }
-      }
+    // Precise peer comparison bucket, derived from mfapi.in's own category
+    // string + the fund name (e.g. splits "Sectoral/Thematic" into
+    // "Sectoral - MNC" vs "Sectoral - Technology") — best-effort only, a
+    // manual/unmatched fund or an mfapi.in miss just leaves this null. Fetched
+    // before the final plan, so that one is made from fresh data.
+    const details = new Map<string, FundDetails>();
+    const detailsKey = (p: { owner: string; scheme_code: string | null }) => `${p.owner}|${p.scheme_code}`;
+    for (const f of validFunds) {
+      details.set(detailsKey(f), { category: f.category, amc: f.amc, mf_api_category: null, peer_group: null });
+    }
+    const toLookUp = planFrom(saved, mode).filter((p) => !p.blocked && p.inserts.length > 0 && isRealSchemeCode(p.scheme_code!));
+    for (let i = 0; i < toLookUp.length; i += META_CONCURRENCY) {
+      await Promise.all(
+        toLookUp.slice(i, i + META_CONCURRENCY).map(async (p) => {
+          const meta = await fetchSchemeMeta(p.scheme_code!);
+          const d = details.get(detailsKey(p));
+          if (!meta || !d) return;
+          d.mf_api_category = meta.mf_api_category;
+          d.peer_group = derivePeerGroup(meta.mf_api_category, p.scheme_name);
+        })
+      );
     }
 
-    const rows: Record<string, unknown>[] = [];
-    const schemeCodeCategories = new Map<string, string>();
-    const replaceKeys: { owner: string; scheme_code: string }[] = [];
-    let fundsSkipped = 0;
-    let lotsSkippedDuplicates = 0;
-    let fundsExitedViaCsv = 0;
-    let sellsNettedInCsv = 0;
-    const excessSellsFromCsv: SellGroup[] = [];
+    const plans = planFrom(await loadSavedState(serviceClient, user.id), mode);
+    const blocked = plans
+      .filter((p) => p.blocked)
+      .map((p) => ({ owner: p.owner, scheme_name: p.scheme_name, reason: p.blocked! }));
+    const toWrite = plans.filter((p) => !p.blocked && planHasChanges(p));
 
-    for (const fund of validFunds) {
-      const dupKey = fund.scheme_code ? `${fund.owner}:${fund.scheme_code}` : null;
-      const isDuplicate = !!dupKey && duplicateCounts.has(dupKey);
+    const pendingState = await loadPendingState(serviceClient, user.id, validPending);
+    // Settled orders of a fund that isn't imported must stay pending.
+    const pendingPlanWithout = (left: { owner: string; scheme_code: string | null }[]) => {
+      const keys = new Set(left.map(detailsKey));
+      return planPendingOrders(pendingState, validFunds.filter((f) => !keys.has(detailsKey(f))), validPending, validCancelled);
+    };
+    let pendingPlan = pendingPlanWithout(plans.filter((p) => p.blocked));
 
-      if (isDuplicate && action === "skip") {
-        fundsSkipped++;
-        continue;
+    if (toWrite.length === 0 && pendingPlan.newPending.length === 0 && pendingPlan.clearIds.length === 0) {
+      if (blocked.length > 0) {
+        const list = blocked.map((b) => `${b.scheme_name} (${ownerName(b.owner)}): ${b.reason}`).join("; ");
+        return NextResponse.json({ error: `Nothing was imported. ${list}`, blocked }, { status: 409 });
       }
-      if (isDuplicate && action === "replace" && fund.scheme_code) {
-        replaceKeys.push({ owner: fund.owner, scheme_code: fund.scheme_code });
-      }
-
-      if (fund.sell_txn_count > 0) {
-        sellsNettedInCsv += fund.sell_txn_count;
-      }
-
-      // Net position <= 0 after same-CSV buys/sells — nothing to import.
-      // This CSV alone can't tell whether this fund had units before it —
-      // when it's a duplicate being appended to ("add_lots"), the amount by
-      // which this CSV's sells exceeded this CSV's own buys must have come
-      // out of those pre-existing holdings, so queue it for the same FIFO
-      // reduction as an orphan sell. "replace" duplicates already have their
-      // existing lots queued for full deletion above, so there's nothing
-      // left to reduce there; "skip" duplicates were already skipped.
-      if (fund.fully_exited) {
-        fundsExitedViaCsv++;
-        if (isDuplicate && action === "add_lots" && fund.scheme_code && fund.sell_units_excess > 0) {
-          excessSellsFromCsv.push({
-            owner: fund.owner,
-            scheme_code: fund.scheme_code,
-            scheme_name: fund.scheme_name,
-            total_units: fund.sell_units_excess,
-          });
-        }
-        continue;
-      }
-
-      const finalSchemeCode =
-        fund.scheme_code ?? `manual-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-
-      // Precise peer comparison bucket, derived from mfapi.in's own category
-      // string + the fund name (e.g. splits "Sectoral/Thematic" into
-      // "Sectoral - MNC" vs "Sectoral - Technology") — best-effort only, a
-      // manual/unmatched fund or an mfapi.in miss just leaves this null.
-      let mfApiCategory: string | null = null;
-      let peerGroup: string | null = null;
-      if (fund.scheme_code && isRealSchemeCode(fund.scheme_code)) {
-        const meta = await fetchSchemeMeta(fund.scheme_code);
-        if (meta) {
-          mfApiCategory = meta.mf_api_category;
-          peerGroup = derivePeerGroup(meta.mf_api_category, fund.scheme_name);
-        }
-      }
-
-      for (const lot of fund.lots) {
-        if (isDuplicate && action === "add_lots" && fund.scheme_code) {
-          const keyPrefix = `${fund.owner}:${fund.scheme_code}`;
-          const settlementId = (lot.settlement_id ?? "").trim();
-          if (settlementId) {
-            if (existingSettlementIds.has(`${keyPrefix}:${settlementId}`)) {
-              lotsSkippedDuplicates++;
-              continue;
-            }
-          } else if (existingFallbackKeys.has(`${keyPrefix}:${lot.trade_date}|${lot.amount}|${lot.units}`)) {
-            lotsSkippedDuplicates++;
-            continue;
-          }
-        }
-
-        rows.push({
-          user_id: user.id,
-          owner: fund.owner,
-          scheme_code: finalSchemeCode,
-          scheme_name: fund.scheme_name,
-          category: fund.category,
-          amc: fund.amc,
-          units: lot.units,
-          avg_nav: lot.nav,
-          invested_amount: lot.amount,
-          as_on_date: lot.trade_date,
-          lot_type: lot.lot_type === "sell" ? "lumpsum" : (lot.lot_type ?? "lumpsum"),
-          mf_api_category: mfApiCategory,
-          peer_group: peerGroup,
-          settlement_id: lot.settlement_id ?? null,
-          order_tag: textOrNull(lot.order_tag),
-          ordered_at: textOrNull(lot.ordered_at),
-        });
-      }
-
-      if (fund.scheme_code) {
-        schemeCodeCategories.set(fund.scheme_code, fund.category);
-      }
+      const ignored = plans.reduce((n, p) => n + p.sells_ignored, 0);
+      const reason = plans.some((p) => p.skipped && p.buys_ignored + p.sells_ignored > 0)
+        ? `funds you already hold were skipped${ignored > 0 ? `, and ${ignored} sale(s) ignored` : ""}`
+        : "all lots were already imported";
+      return NextResponse.json({ error: `No lots to import (${reason})` }, { status: 400 });
     }
 
-    // SELL rows whose fund had no BUY rows in this CSV — apply against
-    // existing mf_holdings (FIFO, oldest lot first) rather than importing.
-    const validSells: {
-      owner: Owner;
-      scheme_code: string;
-      scheme_name: string;
-      units: number;
-      trade_date: string;
-      key: string;
-    }[] = [];
-    // Every parseable SELL row, netted or not — recorded for calendar/history
-    // display only (mf_sell_transactions is never read by any balance math).
-    const sellsToRecord: {
-      owner: Owner;
-      scheme_code: string | null;
-      scheme_name: string;
-      trade_date: string;
-      amount: number;
-      units: number;
-      settlement_id: string | null;
-      matched_in_csv: boolean;
-      key: string;
-    }[] = [];
-    if (Array.isArray(sells)) {
-      for (const raw of sells as RawConfirmSell[]) {
-        if (!raw) continue;
-        const owner = raw.owner === "praveen" || raw.owner === "geetha" ? raw.owner : null;
-        const schemeCode =
-          typeof raw.scheme_code === "string" && raw.scheme_code.trim() ? raw.scheme_code.trim() : null;
-        const schemeName = typeof raw.scheme_name === "string" ? raw.scheme_name : "";
-        const tradeDate = typeof raw.trade_date === "string" ? raw.trade_date : "";
-        const amount = Number(raw.amount);
-        const units = Number(raw.units);
-        const settlementId =
-          typeof raw.settlement_id === "string" && raw.settlement_id.trim() ? raw.settlement_id.trim() : null;
-
-        if (!owner || !Number.isFinite(units) || units <= 0) continue;
-
-        const key = sellKey({ owner, scheme_code: schemeCode, settlement_id: settlementId, trade_date: tradeDate, units });
-        if (tradeDate && Number.isFinite(amount)) {
-          sellsToRecord.push({
-            owner,
-            scheme_code: schemeCode,
-            scheme_name: schemeName,
-            trade_date: tradeDate,
-            amount,
-            units,
-            settlement_id: settlementId,
-            matched_in_csv: raw.matched_in_csv === true,
-            key,
-          });
-        }
-
-        if (raw.matched_in_csv === true) continue;
-        if (!schemeCode) {
-          console.warn(
-            `Skipping sell of ${units} units for "${schemeName || "unknown fund"}" — no scheme_code to match against existing holdings`
-          );
-          continue;
-        }
-        validSells.push({ owner, scheme_code: schemeCode, scheme_name: schemeName, units, trade_date: tradeDate, key });
-      }
-    }
-
-    const serviceClient = createServiceClient();
-
-    // Both tables need migration_011's columns. Checked before anything is
-    // written: "replace" deletes the old lots first, so an insert failing on
-    // a missing column afterwards would lose them.
-    if (rows.length > 0) {
+    // Needs migration_011's columns; without them every insert would fail.
+    if (toWrite.some((p) => p.ledger_buys.length > 0 || p.inserts.length > 0)) {
       const checks = await Promise.all(
         ["mf_holdings", "mf_transactions"].map((table) =>
           serviceClient.from(table).select("order_tag, ordered_at").limit(1)
@@ -767,112 +609,17 @@ export async function POST(request: Request) {
       }
     }
 
-    // SELL orders already recorded by an earlier import have already been
-    // applied to holdings — re-uploading a CSV that contains them must not
-    // subtract the units again. Recording uses the same key.
-    const recordedSellKeys = new Set<string>();
-    {
-      const { data: recordedSells, error: recordedError } = await serviceClient
-        .from("mf_sell_transactions")
-        .select("owner, scheme_code, settlement_id, trade_date, units")
-        .eq("user_id", user.id);
-      if (recordedError) {
-        console.error("Failed to load recorded sells for re-apply check:", recordedError.message);
-      }
-      for (const row of recordedSells ?? []) {
-        recordedSellKeys.add(
-          sellKey({
-            owner: row.owner as string,
-            scheme_code: (row.scheme_code as string | null) ?? null,
-            settlement_id: (row.settlement_id as string | null) ?? null,
-            trade_date: String(row.trade_date),
-            units: Number(row.units),
-          })
-        );
-      }
-    }
-
-    // Exception: the fund had NO holdings before this upload and this upload
-    // re-inserts a lot dated on/before the sale — holdings were rebuilt from
-    // scratch (e.g. its import was deleted), so the sale must apply again.
-    // If the fund still has lots, the sale is already reflected in them.
-    const rebuiltBefore = (owner: Owner, schemeCode: string, tradeDate: string) =>
-      !duplicateCounts.has(`${owner}:${schemeCode}`) &&
-      rows.some((r) => r.owner === owner && r.scheme_code === schemeCode && String(r.as_on_date) <= tradeDate);
-
-    let sellsSkippedAlreadyApplied = 0;
-    const sellsToApply = validSells.filter((s) => {
-      if (!recordedSellKeys.has(s.key) || rebuiltBefore(s.owner, s.scheme_code, s.trade_date)) return true;
-      sellsSkippedAlreadyApplied++;
-      return false;
-    });
-
-    // A fully-exited fund's excess sell units come out of pre-existing
-    // holdings; if every one of its sells in this CSV was already recorded,
-    // that reduction already happened on the earlier import.
-    const excessToApply = excessSellsFromCsv.filter((e) => {
-      const fundSells = sellsToRecord.filter(
-        (r) => r.matched_in_csv && r.owner === e.owner && r.scheme_code === e.scheme_code
-      );
-      const alreadyApplied = fundSells.length > 0 && fundSells.every((r) => recordedSellKeys.has(r.key));
-      if (alreadyApplied) sellsSkippedAlreadyApplied++;
-      return !alreadyApplied;
-    });
-
-    // Only sells not yet recorded need recording (also dedupes within this batch).
-    const newSellsToRecord = sellsToRecord.filter((r) => {
-      if (recordedSellKeys.has(r.key)) return false;
-      recordedSellKeys.add(r.key);
-      return true;
-    });
-
-    const sellGroupMap = new Map<string, SellGroup>();
-    const addToSellGroup = (owner: Owner, scheme_code: string, scheme_name: string, units: number) => {
-      const key = `${owner}:${scheme_code}`;
-      const existing = sellGroupMap.get(key);
-      if (existing) {
-        existing.total_units += units;
-      } else {
-        sellGroupMap.set(key, { owner, scheme_code, scheme_name, total_units: units });
-      }
-    };
-    for (const s of sellsToApply) {
-      addToSellGroup(s.owner, s.scheme_code, s.scheme_name, s.units);
-    }
-    for (const s of excessToApply) {
-      addToSellGroup(s.owner, s.scheme_code, s.scheme_name, s.total_units);
-    }
-
-    const pendingPlan = await planPendingOrders(serviceClient, user.id, validFunds, validPending, validCancelled);
-    const hasPendingWork = pendingPlan.newPending.length > 0 || pendingPlan.clearIds.length > 0;
-
-    // A fund that's fully bought-and-sold within this CSV, with no prior
-    // holdings to reduce, produces neither a row to insert nor a sellGroupMap
-    // entry — but its SELL rows still need to reach mf_sell_transactions for
-    // calendar display, so that alone must not trip this guard. Neither do
-    // pending orders to save or clear.
-    if (rows.length === 0 && sellGroupMap.size === 0 && newSellsToRecord.length === 0 && !hasPendingWork) {
-      const reason =
-        lotsSkippedDuplicates > 0
-          ? "all lots were already imported"
-          : "all funds were skipped as duplicates or fully exited";
-      return NextResponse.json({ error: `No lots to import (${reason})` }, { status: 400 });
-    }
-
-    for (const { owner, scheme_code } of replaceKeys) {
-      await supabase.from("mf_holdings").delete().eq("user_id", user.id).eq("owner", owner).eq("scheme_code", scheme_code);
-    }
-
-    // mf_cas_imports is inserted FIRST (per owner) so each holding row can
-    // carry the batch's id — lets a later delete of the import remove every
-    // holding it created. Writes to mf_cas_imports go through the service
-    // client per the project's RLS convention for sync/import audit tables.
+    // mf_cas_imports is inserted FIRST (per owner) so each row can carry the
+    // batch's id — lets a later delete of the import remove every holding it
+    // created.
     const importIdMap = new Map<string, string>();
+    const addsRows = (p: Plan) => p.inserts.length > 0 || p.ledger_buys.length > 0;
     const ownersImported = Array.from(
-      new Set([...rows.map((r) => r.owner as string), ...pendingPlan.newPending.map((p) => p.owner)])
+      new Set([...toWrite.filter(addsRows).map((p) => p.owner), ...pendingPlan.newPending.map((p) => p.owner)])
     );
+    const lotsOf = (owner: string, of: Plan[]) =>
+      of.filter((p) => p.owner === owner).reduce((n, p) => n + p.inserts.length, 0);
     for (const owner of ownersImported) {
-      const ownerLots = rows.filter((r) => r.owner === owner).length;
       const { data: importRow, error: importError } = await serviceClient
         .from("mf_cas_imports")
         .insert({
@@ -880,151 +627,59 @@ export async function POST(request: Request) {
           owner,
           filename: importFilename,
           status: "success",
-          rows_imported: ownerLots,
+          rows_imported: lotsOf(owner, toWrite),
         })
         .select()
         .single();
       if (importError) {
-        console.error(`Failed to create mf_cas_imports row for owner ${owner}:`, importError.message);
-        continue;
+        if (importIdMap.size > 0) {
+          await serviceClient.from("mf_cas_imports").delete().in("id", Array.from(importIdMap.values()));
+        }
+        return NextResponse.json(
+          { error: `Nothing was imported: couldn't create the import record (${importError.message})` },
+          { status: 500 }
+        );
       }
       importIdMap.set(owner, importRow.id as string);
     }
 
-    for (const row of rows) {
-      row.import_id = importIdMap.get(row.owner as string) ?? null;
-    }
-
-    let inserted: { id: string }[] | null = [];
-    if (rows.length > 0) {
-      const { data, error } = await supabase.from("mf_holdings").insert(rows).select();
+    // One fund failing doesn't stop the others.
+    const errors: string[] = [];
+    const done: Plan[] = [];
+    const failed: Plan[] = [];
+    for (const plan of toWrite) {
+      const error = await writePlan(
+        serviceClient,
+        user.id,
+        plan,
+        details.get(detailsKey(plan)),
+        importIdMap.get(plan.owner) ?? null
+      );
       if (error) {
-        return NextResponse.json({ error: error.message }, { status: 500 });
-      }
-      inserted = data;
-
-      // Ledger copy of every BUY lot just inserted, for the Reports page.
-      // Uses the service client — like mf_cas_imports, this is a
-      // write-only-by-import audit table, not a user-editable one.
-      //
-      // The ledger records each purchase once. A lot can be inserted into
-      // mf_holdings again after its first copy was removed without deleting
-      // the import (a "replace" re-import, an over-sell that deleted the lot
-      // and a later rebuild, a manual cleanup), so skip BUY events the ledger
-      // already has — otherwise Reports counts that purchase twice.
-      const ledgerBuyKey = (r: {
-        owner: unknown;
-        scheme_code: unknown;
-        settlement_id: unknown;
-        trade_date: unknown;
-        units: unknown;
-      }) =>
-        `${r.owner}:${r.scheme_code ?? ""}:${r.settlement_id ?? ""}:${String(r.trade_date).slice(0, 10)}:${Number(r.units).toFixed(4)}`;
-      const existingLedgerBuys = new Set<string>();
-      const ledgerCodes = Array.from(new Set(rows.map((r) => r.scheme_code as string)));
-      const { data: ledgerRows, error: ledgerReadError } = await serviceClient
-        .from("mf_transactions")
-        .select("owner, scheme_code, settlement_id, trade_date, units")
-        .eq("user_id", user.id)
-        .eq("transaction_type", "BUY")
-        .in("scheme_code", ledgerCodes);
-      if (ledgerReadError) {
-        console.error("Failed to load ledger for BUY dedupe:", ledgerReadError.message);
-      }
-      for (const t of ledgerRows ?? []) existingLedgerBuys.add(ledgerBuyKey(t));
-
-      const buyTransactionRows = rows
-        .filter(
-          (r) =>
-            !existingLedgerBuys.has(
-              ledgerBuyKey({
-                owner: r.owner,
-                scheme_code: r.scheme_code,
-                settlement_id: r.settlement_id,
-                trade_date: r.as_on_date,
-                units: r.units,
-              })
-            )
-        )
-        .map((r) => ({
-        user_id: r.user_id,
-        import_id: r.import_id,
-        owner: r.owner,
-        scheme_code: r.scheme_code,
-        scheme_name: r.scheme_name,
-        category: r.category,
-        transaction_type: "BUY",
-        lot_type: r.lot_type,
-        amount: r.invested_amount,
-        units: r.units,
-        nav: r.avg_nav,
-        trade_date: r.as_on_date,
-        settlement_id: r.settlement_id,
-        order_tag: r.order_tag,
-        ordered_at: r.ordered_at,
-      }));
-      const { error: buyTxnError } =
-        buyTransactionRows.length > 0
-          ? await serviceClient.from("mf_transactions").insert(buyTransactionRows)
-          : { error: null };
-      if (buyTxnError) {
-        console.error("Failed to record BUY transactions in ledger:", buyTxnError.message);
+        console.error(`Import failed for ${plan.owner}/${plan.scheme_code}: ${error}`);
+        errors.push(`${plan.scheme_name} (${ownerName(plan.owner)}): ${error}`);
+        failed.push(plan);
+      } else {
+        done.push(plan);
       }
     }
+    if (failed.length > 0) pendingPlan = pendingPlanWithout([...plans.filter((p) => p.blocked), ...failed]);
 
-    // Apply orphan sells (no matching BUY in this CSV) against existing
-    // holdings — independent of the buy-side insert above.
-    const { lots_reduced, funds_exited: fundsExitedViaDb } = await applySellsToExistingHoldings(
-      serviceClient,
-      user.id,
-      Array.from(sellGroupMap.values())
-    );
+    for (const [owner, id] of Array.from(importIdMap.entries())) {
+      const incomplete = [...failed, ...plans.filter((p) => p.blocked)].some((p) => p.owner === owner);
+      if (!incomplete) continue;
+      const wroteSomething =
+        done.some((p) => p.owner === owner && addsRows(p)) || pendingPlan.newPending.some((p) => p.owner === owner);
+      const { error } = await serviceClient
+        .from("mf_cas_imports")
+        .update({ status: wroteSomething ? "partial" : "failed", rows_imported: lotsOf(owner, done) })
+        .eq("id", id);
+      if (error) errors.push(`Import history may show the wrong lot count: ${error.message}`);
+    }
 
-    // Persist every new SELL row (netted-in-CSV or applied-to-DB) for
-    // calendar/history display — and, via sellKey, as the record that the
-    // sale has been applied, so re-importing the same CSV neither duplicates
-    // rows nor subtracts the units again.
-    if (newSellsToRecord.length > 0) {
-      const sellRows = newSellsToRecord
-        .map((s) => ({
-          user_id: user.id,
-          owner: s.owner,
-          scheme_code: s.scheme_code,
-          scheme_name: s.scheme_name,
-          units: s.units,
-          amount: s.amount,
-          trade_date: s.trade_date,
-          settlement_id: s.settlement_id,
-          import_id: importIdMap.get(s.owner) ?? null,
-        }));
-
-      if (sellRows.length > 0) {
-        const { error: sellInsertError } = await serviceClient.from("mf_sell_transactions").insert(sellRows);
-        if (sellInsertError) {
-          console.error("Failed to record sell transactions for calendar display:", sellInsertError.message);
-        }
-
-        // Same deduped set, mirrored into the ledger for the Reports page.
-        const sellTransactionRows = sellRows.map((s) => ({
-          user_id: s.user_id,
-          import_id: s.import_id,
-          owner: s.owner,
-          scheme_code: s.scheme_code,
-          scheme_name: s.scheme_name,
-          category: null,
-          transaction_type: "SELL",
-          lot_type: null,
-          amount: s.amount,
-          units: s.units,
-          nav: s.units > 0 ? s.amount / s.units : null,
-          trade_date: s.trade_date,
-          settlement_id: s.settlement_id,
-        }));
-        const { error: sellTxnError } = await serviceClient.from("mf_transactions").insert(sellTransactionRows);
-        if (sellTxnError) {
-          console.error("Failed to record SELL transactions in ledger:", sellTxnError.message);
-        }
-      }
+    const schemeCodeCategories = new Map<string, string>();
+    for (const p of done) {
+      if (addsRows(p)) schemeCodeCategories.set(p.scheme_code!, details.get(detailsKey(p))!.category);
     }
 
     // Pending (PROCESSING) orders: clear the ones that settled or were
@@ -1040,7 +695,7 @@ export async function POST(request: Request) {
         .eq("user_id", user.id)
         .in("id", pendingPlan.clearIds);
       if (clearError) {
-        console.error("Failed to clear settled pending orders:", clearError.message);
+        errors.push(`Settled orders are still shown as processing: ${clearError.message}`);
       } else {
         pendingCleared = pendingPlan.clearIds.length;
       }
@@ -1067,7 +722,7 @@ export async function POST(request: Request) {
         )
         .select("amount");
       if (pendingError) {
-        console.error("Failed to save pending orders:", pendingError.message);
+        errors.push(`Processing orders weren't saved: ${pendingError.message}`);
       } else {
         pendingSaved = savedRows?.length ?? 0;
         pendingSavedAmount = (savedRows ?? []).reduce((sum, r) => sum + Number(r.amount), 0);
@@ -1092,16 +747,21 @@ export async function POST(request: Request) {
       if (owner === "praveen" || owner === "geetha") import_ids[owner] = id;
     }
 
+    const imported = done.filter((p) => p.inserts.length > 0 || p.ledger_buys.length > 0);
+    const sum = (plans: Plan[], of: (p: Plan) => number) => plans.reduce((n, p) => n + of(p), 0);
     return NextResponse.json({
-      funds_imported: validFunds.length - fundsSkipped - fundsExitedViaCsv,
-      funds_skipped: fundsSkipped,
-      lots_imported: inserted?.length ?? rows.length,
-      lots_skipped_duplicates: lotsSkippedDuplicates,
+      funds_imported: imported.length,
+      funds_skipped: plans.filter((p) => p.skipped).length,
+      lots_imported: sum(done, (p) => p.inserts.length),
+      lots_skipped_duplicates: sum(plans, (p) => p.buys_already_saved),
       import_ids,
-      sells_applied: sellsNettedInCsv + sellsToApply.length,
-      sells_skipped_already_applied: sellsSkippedAlreadyApplied,
-      funds_exited: fundsExitedViaCsv + fundsExitedViaDb,
-      lots_reduced,
+      sells_applied: sum(done, (p) => p.sells.length),
+      sells_skipped_already_applied: sum(plans, (p) => p.sells_already_saved),
+      sells_ignored: sum(plans, (p) => p.sells_ignored),
+      funds_exited: done.filter((p) => p.sells.length > 0 && p.units_after === 0).length,
+      lots_reduced: sum(done, (p) => p.lot_changes.filter((c) => c.units > 0).length),
+      blocked,
+      errors,
       pending_saved: pendingSaved,
       pending_cleared: pendingCleared,
       pending_total_amount: pendingTotalAmount,

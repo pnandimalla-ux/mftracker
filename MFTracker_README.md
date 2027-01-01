@@ -429,11 +429,16 @@ exchange_order_id, remarks, tag
 ```
 
 **Parsing rules:**
-- Import only: `status = 'COMPLETE'` AND `units > 0` AND `transaction_mode = 'BUY'`
+- Import only: `status = 'COMPLETE'` AND `units > 0`. Every BUY is its own lot; every SELL is kept separately (never netted)
 - Skip: `REJECTED`, `CANCELLED` orders
 - Scheme codes are resolved by ISIN (`src/lib/schemeResolver.ts`), never by name alone: `KNOWN_ISIN_MAP` → AMFI's `NAVAll.txt` → strict mfapi.in name search, accepted only if `meta.isin_growth` equals the CSV's ISIN → otherwise no code, with a warning in the preview
 - A fund the same owner already holds under a different scheme code is blocked (preview and confirm route) until the saved records are corrected
 - `npm run check:isin -- <csv path>` shows each fund's code, AMFI name and saved code without writing anything
+- What an import changes is decided per owner + fund by `src/lib/importPlan.ts` (pure), used by the preview, the confirm route (recalculated from fresh data) and `npm run check:import -- <csv path>` (read-only):
+  - An order already in `mf_holdings` or the `mf_transactions` ledger isn't imported again. Identity is date + units + amount + settlement ID, counting identical orders — settlement ID alone isn't unique
+  - A sale reduces the oldest lots bought on or before its date, units and invested amount in proportion, and is applied once
+  - **Add new lots** (default), **Skip** (held funds unchanged, sales ignored), **Replace** (rebuild from the file; blocked unless it has every saved purchase and sale)
+  - A fund is blocked, without stopping the others, if a sale exceeds the units available or the result wouldn't match the ledger
 - SIP vs lumpsum (`buyLotType` in `src/lib/parsers/coinCsvParser.ts`) — first match wins, for COMPLETE, PROCESSING and CANCELLED BUY rows:
   1. tag contains `coiniossip` → SIP (set up in the iOS app)
   2. tag starts with `{`, e.g. `{"tag": ["coinweb"]}` → lumpsum
