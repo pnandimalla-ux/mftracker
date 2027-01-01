@@ -470,8 +470,10 @@ Confluence-style full monthly grid. Features:
 - Amber chips = Geetha's SIPs  
 - Weekend dates show "→ next trading day" indicator
 - Today's cell highlighted with blue ring border
-- Summary bar: total monthly outflow + per-owner split + next SIP countdown
-- Owner filter toggle: All / Praveen / Geetha
+- Violet chips = lumpsum purchases (P / G badge shows the owner); amounts are never cut short, only fund names
+- Summary bar: total SIP, executed, processing and lumpsum for the month + per-owner split + next SIP countdown (skips instalments already executed early or processing)
+- Owner filter toggle: All / Praveen / Geetha — applies to the calendar and every summary figure except the per-owner split
+- Lumpsum Purchases table: month filter (follows the calendar's month by default, or All time) with a total row
 - Add / Pause / Delete SIP inline
 
 **SIP data is manual** — Zerodha Coin has no API for SIP schedules. Enter once, stays forever.

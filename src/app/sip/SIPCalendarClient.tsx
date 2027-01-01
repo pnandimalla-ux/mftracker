@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState, type FormEvent } from "react";
+import { useMemo, useState, type FormEvent, type ReactNode } from "react";
 import AppHeader from "@/components/AppHeader";
 import type { MFSIPSchedule, Owner, SIPFrequency } from "@/types/mf";
 import { detectCategory } from "@/lib/analysis/fundCategoriser";
@@ -77,12 +77,63 @@ export interface SellEntry {
   owner: Owner;
 }
 
-// Compact Indian-format money: "₹2.77L" above 1 lakh, "₹42k" below. Shared by
-// the SELL and lumpsum (BUY) calendar chips so the two read consistently.
+// Compact Indian-format money for SELL chips: "₹2.77L" above 1 lakh, "₹42k" below.
 function formatMoneyAbbrev(n: number): string {
   const abs = Math.abs(n);
   if (abs >= 100000) return `₹${(abs / 100000).toFixed(2)}L`;
   return `₹${Math.round(abs / 1000)}k`;
+}
+
+// "₹1,23,456" — SIP and lumpsum chips show the amount in full.
+function formatRupees(n: number): string {
+  return `₹${Math.round(n).toLocaleString("en-IN")}`;
+}
+
+// "2026-12" for year 2026, month index 11.
+function monthKey(year: number, month: number): string {
+  return `${year}-${String(month + 1).padStart(2, "0")}`;
+}
+
+function monthKeyLabel(key: string): string {
+  const [y, m] = key.split("-").map(Number);
+  return `${MONTH_NAMES[m - 1]} ${y}`;
+}
+
+// Chip text: only the fund name may be cut short, never the amount. `note`
+// goes on a second line.
+function ChipText({
+  prefix,
+  name,
+  amount,
+  note,
+}: {
+  prefix?: ReactNode;
+  name: string;
+  amount: number;
+  note?: string;
+}) {
+  return (
+    <>
+      <span className="flex items-baseline gap-1">
+        {prefix && <span className="shrink-0">{prefix}</span>}
+        <span className="min-w-0 flex-1 truncate">{name}</span>
+        <span className="shrink-0 whitespace-nowrap tabular-nums">{formatRupees(amount)}</span>
+      </span>
+      {note && <span className="block truncate text-[9px] opacity-80">{note}</span>}
+    </>
+  );
+}
+
+function OwnerBadge({ owner }: { owner: Owner }) {
+  return (
+    <span
+      className={`inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-[8px] font-bold ${
+        owner === "praveen" ? "bg-blue-100 text-blue-700" : "bg-amber-100 text-amber-700"
+      }`}
+    >
+      {owner === "praveen" ? "P" : "G"}
+    </span>
+  );
 }
 
 // Groups lumpsum holdings into the days of the viewed month — parsed from
@@ -485,6 +536,36 @@ function computeSipCalendarView(
   };
 }
 
+// Quarterly SIPs can be up to three months away.
+const NEXT_SIP_MONTHS_AHEAD = 3;
+
+// The next instalment still to come, on or after today. Instalments already
+// executed early or processing don't count; later months are checked when
+// this month has none left.
+function findNextSip(
+  sips: MFSIPSchedule[],
+  sipLots: SipLotEntry[],
+  pendingOrders: PendingOrderEntry[],
+  today: Date
+): Date | null {
+  for (let offset = 0; offset <= NEXT_SIP_MONTHS_AHEAD; offset++) {
+    const month = new Date(today.getFullYear(), today.getMonth() + offset, 1);
+    const view = computeSipCalendarView(sips, sipLots, pendingOrders, month.getFullYear(), month.getMonth(), today);
+    let next: Date | null = null;
+    view.chipsByDay.forEach((chips) => {
+      for (const { status, sip, scheduled } of chips) {
+        if (status !== "upcoming" || (next && scheduled >= next)) continue;
+        // computeOccurrences only checks start / end by month.
+        const iso = isoFromLocal(scheduled);
+        if (iso < sip.start_date.slice(0, 10) || (sip.end_date && iso > sip.end_date.slice(0, 10))) continue;
+        next = scheduled;
+      }
+    });
+    if (next) return next;
+  }
+  return null;
+}
+
 export default function SIPCalendarClient({
   userEmail,
   initialSips,
@@ -553,11 +634,28 @@ export default function SIPCalendarClient({
   const [lumpsumFilterOwner, setLumpsumFilterOwner] = useState<"all" | Owner>("all");
   const [lumpsumFilterCategory, setLumpsumFilterCategory] = useState("all");
 
-  const groupedLumpsums = useMemo(() => groupLumpsums(lumpsums), [lumpsums]);
+  // "all", a "yyyy-mm" month, or null to follow the calendar's month.
+  const [lumpsumFilterMonth, setLumpsumFilterMonth] = useState<string | null>(null);
+  const viewedMonthKey = monthKey(viewYear, viewMonth);
+  const lumpsumMonth = lumpsumFilterMonth ?? viewedMonthKey;
+
+  const lumpsumMonthOptions = useMemo(
+    () =>
+      Array.from(new Set([viewedMonthKey, lumpsumMonth, ...lumpsums.map((l) => l.trade_date.slice(0, 7))]))
+        .filter((m) => m !== "all")
+        .sort()
+        .reverse(),
+    [lumpsums, viewedMonthKey, lumpsumMonth]
+  );
+
+  const groupedLumpsums = useMemo(
+    () => groupLumpsums(lumpsumMonth === "all" ? lumpsums : lumpsums.filter((l) => l.trade_date.startsWith(lumpsumMonth))),
+    [lumpsums, lumpsumMonth]
+  );
 
   const lumpsumCategoryOptions = useMemo(
-    () => Array.from(new Set(groupedLumpsums.map((l) => l.category))).sort(),
-    [groupedLumpsums]
+    () => Array.from(new Set(lumpsums.map((l) => detectCategory(l.scheme_name).category))).sort(),
+    [lumpsums]
   );
 
   const filteredLumpsums = useMemo(() => {
@@ -568,33 +666,44 @@ export default function SIPCalendarClient({
     });
   }, [groupedLumpsums, lumpsumFilterOwner, lumpsumFilterCategory]);
 
+  const filteredLumpsumTotal = filteredLumpsums.reduce((sum, l) => sum + l.amount, 0);
+
   const occurrencesThisView = useMemo(
     () => computeOccurrences(sips, viewYear, viewMonth),
     [sips, viewYear, viewMonth]
   );
 
+  // Everything the calendar and summary bar show for the selected owner.
+  // (A lot only ever matches a schedule of the same owner, so filtering
+  // before matching changes no result.)
+  const owned = useMemo(() => {
+    const keep = (r: { owner: Owner }) => ownerFilter === "all" || r.owner === ownerFilter;
+    return {
+      sips: sips.filter(keep),
+      sipLots: sipLots.filter(keep),
+      pendingOrders: pendingOrders.filter(keep),
+      lumpsums: lumpsums.filter(keep),
+      sells: sells.filter(keep),
+    };
+  }, [sips, sipLots, pendingOrders, lumpsums, sells, ownerFilter]);
+
   const sipView = useMemo(
-    () => computeSipCalendarView(sips, sipLots, pendingOrders, viewYear, viewMonth, today),
-    [sips, sipLots, pendingOrders, viewYear, viewMonth, today]
+    () => computeSipCalendarView(owned.sips, owned.sipLots, owned.pendingOrders, viewYear, viewMonth, today),
+    [owned, viewYear, viewMonth, today]
   );
 
   const lumpsumsByDay = useMemo(
-    () => computeLumpsumsByDay(lumpsums, viewYear, viewMonth),
-    [lumpsums, viewYear, viewMonth]
+    () => computeLumpsumsByDay(owned.lumpsums, viewYear, viewMonth),
+    [owned, viewYear, viewMonth]
   );
+
+  const lumpsumsThisMonth = useMemo(() => Array.from(lumpsumsByDay.values()).flat(), [lumpsumsByDay]);
+  const lumpsumTotalThisMonth = lumpsumsThisMonth.reduce((sum, l) => sum + Number(l.amount), 0);
 
   const sellsByDay = useMemo(
-    () => computeSellsByDay(sells, viewYear, viewMonth),
-    [sells, viewYear, viewMonth]
+    () => computeSellsByDay(owned.sells, viewYear, viewMonth),
+    [owned, viewYear, viewMonth]
   );
-
-  const totalThisMonth = useMemo(() => {
-    let sum = 0;
-    occurrencesThisView.forEach((list) =>
-      list.forEach((o) => (sum += o.sip.amount))
-    );
-    return sum;
-  }, [occurrencesThisView]);
 
   const totalsByOwner = useMemo(() => {
     const totals: Record<Owner, number> = { praveen: 0, geetha: 0 };
@@ -606,15 +715,15 @@ export default function SIPCalendarClient({
     return totals;
   }, [occurrencesThisView]);
 
-  const nextSipCountdown = useMemo(() => {
-    const occ = computeOccurrences(sips, today.getFullYear(), today.getMonth());
-    const upcomingDays: number[] = [];
-    occ.forEach((_list, day) => {
-      if (day >= today.getDate()) upcomingDays.push(day);
-    });
-    if (upcomingDays.length === 0) return null;
-    return Math.min(...upcomingDays) - today.getDate();
-  }, [sips, today]);
+  const totalThisMonth =
+    ownerFilter === "all" ? totalsByOwner.praveen + totalsByOwner.geetha : totalsByOwner[ownerFilter];
+
+  const nextSip = useMemo(() => {
+    const date = findNextSip(owned.sips, owned.sipLots, owned.pendingOrders, today);
+    if (!date) return null;
+    const todayStart = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+    return { date, days: Math.round((date.getTime() - todayStart.getTime()) / DAY_MS) };
+  }, [owned, today]);
 
   const goPrevMonth = () => {
     if (viewMonth === 0) {
@@ -814,7 +923,7 @@ export default function SIPCalendarClient({
 
       <main className="mx-auto max-w-6xl px-4 py-8">
         {/* Summary bar */}
-        <div className="mb-6 grid grid-cols-2 gap-4 rounded-xl border border-slate-200 bg-white p-4 md:grid-cols-3 xl:grid-cols-6 [&>*]:min-w-0">
+        <div className="mb-6 grid grid-cols-2 gap-4 rounded-xl border border-slate-200 bg-white p-4 md:grid-cols-4 [&>*]:min-w-0">
           <div>
             <p className="text-xs font-medium text-slate-500">
               Total SIP this month
@@ -835,6 +944,13 @@ export default function SIPCalendarClient({
             <p className="mt-1 text-xl font-semibold text-slate-900">
               ₹{Math.round(sipView.processingTotal).toLocaleString("en-IN")}{" "}
               <span className="text-sm font-normal text-slate-500">({sipView.processingCount})</span>
+            </p>
+          </div>
+          <div>
+            <p className="text-xs font-medium text-slate-500">Lumpsum this month</p>
+            <p className="mt-1 text-xl font-semibold text-violet-700">
+              {formatRupees(lumpsumTotalThisMonth)}{" "}
+              <span className="text-sm font-normal text-slate-500">({lumpsumsThisMonth.length})</span>
             </p>
           </div>
           <div>
@@ -866,14 +982,17 @@ export default function SIPCalendarClient({
           <div>
             <p className="text-xs font-medium text-slate-500">Next SIP</p>
             <p className="mt-1 break-words text-sm font-semibold leading-snug text-slate-900">
-              {nextSipCountdown === null
-                ? "No more SIPs this month"
-                : nextSipCountdown === 0
+              {nextSip === null
+                ? "No upcoming SIPs"
+                : nextSip.days === 0
                   ? "Today"
-                  : `In ${nextSipCountdown} day${nextSipCountdown === 1 ? "" : "s"}`}
+                  : `In ${nextSip.days} day${nextSip.days === 1 ? "" : "s"}`}
+              {nextSip && nextSip.days > 0 && (
+                <span className="font-normal text-slate-500"> · {formatDayMonth(nextSip.date)}</span>
+              )}
             </p>
           </div>
-          <div>
+          <div className="col-span-2">
             <p className="mb-1 text-xs font-medium text-slate-500">
               Owner filter
             </p>
@@ -917,7 +1036,9 @@ export default function SIPCalendarClient({
             </button>
           </div>
 
-          <div className="grid grid-cols-7 gap-px overflow-hidden rounded-lg border border-slate-200 bg-slate-200 text-xs">
+          {/* Scrolls sideways on narrow screens so chip amounts always fit. */}
+          <div className="overflow-x-auto">
+          <div className="grid min-w-[840px] grid-cols-7 gap-px overflow-hidden rounded-lg border border-slate-200 bg-slate-200 text-xs">
             {WEEKDAY_NAMES.map((d) => (
               <div
                 key={d}
@@ -929,31 +1050,11 @@ export default function SIPCalendarClient({
 
             {cells.map((day, i) => {
               const weekendCol = i % 7 === 0 || i % 7 === 6;
-              const occ = day
-                ? (sipView.chipsByDay.get(day) ?? []).filter(
-                    (c) => ownerFilter === "all" || c.sip.owner === ownerFilter
-                  )
-                : [];
-              const dayUnscheduled = day
-                ? (sipView.unscheduledByDay.get(day) ?? []).filter(
-                    (l) => ownerFilter === "all" || l.owner === ownerFilter
-                  )
-                : [];
-              const dayPending = day
-                ? (sipView.unscheduledPendingByDay.get(day) ?? []).filter(
-                    (p) => ownerFilter === "all" || p.order.owner === ownerFilter
-                  )
-                : [];
-              const dayLumpsums = day
-                ? (lumpsumsByDay.get(day) ?? []).filter(
-                    (l) => ownerFilter === "all" || l.owner === ownerFilter
-                  )
-                : [];
-              const daySells = day
-                ? (sellsByDay.get(day) ?? []).filter(
-                    (s) => ownerFilter === "all" || s.owner === ownerFilter
-                  )
-                : [];
+              const occ = day ? sipView.chipsByDay.get(day) ?? [] : [];
+              const dayUnscheduled = day ? sipView.unscheduledByDay.get(day) ?? [] : [];
+              const dayPending = day ? sipView.unscheduledPendingByDay.get(day) ?? [] : [];
+              const dayLumpsums = day ? lumpsumsByDay.get(day) ?? [] : [];
+              const daySells = day ? sellsByDay.get(day) ?? [] : [];
 
               return (
                 <div
@@ -973,7 +1074,8 @@ export default function SIPCalendarClient({
                           const amount = lot?.amount ?? pending?.amount ?? sip.amount;
                           let title = `${sip.scheme_name} — ₹${sip.amount.toLocaleString("en-IN")}`;
                           let chipClass = isPraveen ? "bg-blue-100 text-blue-700" : "bg-amber-100 text-amber-700";
-                          let label = `${sip.scheme_name} · ₹${amount.toLocaleString("en-IN")}`;
+                          const forMonth = `For ${MONTH_NAMES[scheduled.getMonth()].slice(0, 3)} ${ordinal(scheduled.getDate())} SIP (${shift})`;
+                          let note: string | undefined;
                           if (status === "processing" && pending) {
                             const orderDate = localDateFromIso(pending.trade_date);
                             title =
@@ -981,9 +1083,7 @@ export default function SIPCalendarClient({
                               (shift ? `\nFor the ${formatShortDate(scheduled)} instalment (${shift})` : "") +
                               (stale ? "\nStill processing after 7 days — check Coin; re-import once settled" : "");
                             chipClass = `border border-dashed bg-white ${isPraveen ? "border-blue-400 text-blue-700" : "border-amber-400 text-amber-700"}`;
-                            if (shift && shownOn === "lot") {
-                              label = `${sip.scheme_name} · ${MONTH_NAMES[scheduled.getMonth()].slice(0, 3)} ${ordinal(scheduled.getDate())} SIP (${shift})`;
-                            }
+                            if (shift && shownOn === "lot") note = forMonth;
                           } else if (status === "executed" && lot && shift) {
                             const lotDate = localDateFromIso(lot.trade_date);
                             const detail = `₹${lot.amount.toLocaleString("en-IN")} · ${formatUnits(lot.units)} units`;
@@ -995,7 +1095,7 @@ export default function SIPCalendarClient({
                                 `✓ ${sip.scheme_name}\nExecuted ${shift} on ${formatDayMonth(lotDate)} · ${detail}\n` +
                                 `Counts as the ${formatShortDate(scheduled)} instalment`;
                               chipClass = `border bg-white ${isPraveen ? "border-blue-400 text-blue-700" : "border-amber-400 text-amber-700"}`;
-                              label = `${sip.scheme_name} · ${MONTH_NAMES[scheduled.getMonth()].slice(0, 3)} ${ordinal(scheduled.getDate())} SIP (${shift})`;
+                              note = forMonth;
                             }
                           } else if (status === "executed" && lot) {
                             title =
@@ -1013,13 +1113,24 @@ export default function SIPCalendarClient({
                             <div key={key} className="group relative">
                               <span
                                 title={title}
-                                className={`block truncate rounded-full px-2 py-0.5 pr-4 text-[10px] font-medium ${chipClass}`}
+                                className={`block rounded-lg px-1.5 py-0.5 text-[10px] font-medium ${chipClass}`}
                               >
-                                {status === "executed" && "✓ "}
-                                {status === "processing" && stale && <span className="font-bold text-amber-500">! </span>}
-                                {status === "processing" && "⏳ "}
-                                {status === "missed" && <span className="font-bold text-red-400">! </span>}
-                                {label}
+                                <ChipText
+                                  prefix={
+                                    status === "executed" ? (
+                                      "✓"
+                                    ) : status === "processing" ? (
+                                      <>
+                                        {stale && <span className="font-bold text-amber-500">! </span>}⏳
+                                      </>
+                                    ) : status === "missed" ? (
+                                      <span className="font-bold text-red-400">!</span>
+                                    ) : undefined
+                                  }
+                                  name={sip.scheme_name}
+                                  amount={amount}
+                                  note={note}
+                                />
                               </span>
                               <button
                                 type="button"
@@ -1042,13 +1153,13 @@ export default function SIPCalendarClient({
                           <span
                             key={`unscheduled-${ui}`}
                             title={`SIP (no schedule) — ${l.scheme_name}\n${formatShortDate(localDateFromIso(l.trade_date))} · ₹${l.amount.toLocaleString("en-IN")} · ${formatUnits(l.units)} units`}
-                            className={`block truncate rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                            className={`block rounded-lg border px-1.5 py-0.5 text-[10px] font-medium ${
                               l.owner === "praveen"
                                 ? "border-blue-300 bg-blue-50 text-blue-700"
                                 : "border-amber-300 bg-amber-50 text-amber-700"
                             }`}
                           >
-                            ✓ {l.scheme_name} · {formatMoneyAbbrev(l.amount)} · SIP (no schedule)
+                            <ChipText prefix="✓" name={l.scheme_name} amount={l.amount} note="SIP (no schedule)" />
                           </span>
                         ))}
                         {dayPending.map(({ order, stale }, pi) => (
@@ -1060,32 +1171,45 @@ export default function SIPCalendarClient({
                               (order.remarks ? `\n${order.remarks}` : "") +
                               (stale ? "\nStill processing after 7 days — check Coin; re-import once settled" : "")
                             }
-                            className={`block truncate rounded-full border border-dashed bg-white px-2 py-0.5 text-[10px] font-medium ${
-                              order.owner === "praveen" ? "border-blue-400 text-blue-700" : "border-amber-400 text-amber-700"
+                            className={`block rounded-lg border border-dashed bg-white px-1.5 py-0.5 text-[10px] font-medium ${
+                              order.lot_type === "lumpsum"
+                                ? "border-violet-400 text-violet-700"
+                                : order.owner === "praveen"
+                                  ? "border-blue-400 text-blue-700"
+                                  : "border-amber-400 text-amber-700"
                             }`}
                           >
-                            {stale && <span className="font-bold text-amber-500">! </span>}⏳ {order.scheme_name} ·{" "}
-                            {formatMoneyAbbrev(order.amount)} · {order.lot_type === "sip" ? "SIP" : "lumpsum"} processing
+                            <ChipText
+                              prefix={
+                                <>
+                                  {stale && <span className="font-bold text-amber-500">! </span>}⏳
+                                  {order.lot_type === "lumpsum" && (
+                                    <>
+                                      {" "}
+                                      <OwnerBadge owner={order.owner} />
+                                    </>
+                                  )}
+                                </>
+                              }
+                              name={order.scheme_name}
+                              amount={order.amount}
+                              note={order.lot_type === "sip" ? "SIP processing" : "Lumpsum processing"}
+                            />
                           </span>
                         ))}
                         {dayLumpsums.map((l, li) => (
-                          <div key={`lumpsum-${li}`} className="flex items-center gap-1">
-                            <span
-                              className={`inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-[8px] font-bold ${
-                                l.owner === "praveen"
-                                  ? "bg-blue-100 text-blue-700"
-                                  : "bg-amber-100 text-amber-700"
-                              }`}
-                            >
-                              {l.owner === "praveen" ? "P" : "G"}
-                            </span>
-                            <span
-                              title={`Lumpsum — ${l.scheme_name} — ₹${l.amount.toLocaleString("en-IN")}`}
-                              className="block flex-1 truncate rounded-full border border-slate-300 bg-slate-100 px-1.5 py-0.5 text-[9px] font-medium text-slate-600"
-                            >
-                              {l.scheme_name} · {formatMoneyAbbrev(l.amount)}
-                            </span>
-                          </div>
+                          <span
+                            key={`lumpsum-${li}`}
+                            title={`Lumpsum — ${l.scheme_name} — ₹${l.amount.toLocaleString("en-IN")}`}
+                            className="block rounded-lg border border-violet-300 bg-violet-100 px-1.5 py-0.5 text-[10px] font-medium text-violet-800"
+                          >
+                            <ChipText
+                              prefix={<OwnerBadge owner={l.owner} />}
+                              name={l.scheme_name}
+                              amount={l.amount}
+                              note="Lumpsum"
+                            />
+                          </span>
                         ))}
                         {daySells.map((s, si) => (
                           <div key={`sell-${si}`} className="flex items-center gap-1">
@@ -1113,6 +1237,7 @@ export default function SIPCalendarClient({
               );
             })}
           </div>
+          </div>
 
           {/* Legend */}
           <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-[11px] text-slate-500">
@@ -1122,7 +1247,7 @@ export default function SIPCalendarClient({
               SIP executed
             </span>
             <span className="flex items-center gap-1.5">
-              <span className="rounded-full border border-blue-400 bg-white px-2 py-0.5 text-[10px] font-medium text-blue-700">✓ Nov 1st SIP (early)</span>
+              <span className="rounded-full border border-blue-400 bg-white px-2 py-0.5 text-[10px] font-medium text-blue-700">✓ For Nov 1st SIP (early)</span>
               Executed early/late for another month&apos;s SIP
             </span>
             <span className="flex items-center gap-1.5">
@@ -1146,7 +1271,7 @@ export default function SIPCalendarClient({
               SIP (no schedule)
             </span>
             <span className="flex items-center gap-1.5">
-              <span className="rounded-full border border-slate-300 bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">Fund</span>
+              <span className="rounded-full border border-violet-300 bg-violet-100 px-2 py-0.5 text-[10px] font-medium text-violet-800">Fund</span>
               Lumpsum
             </span>
             <span className="flex items-center gap-1.5">
@@ -1490,6 +1615,21 @@ export default function SIPCalendarClient({
             <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 px-4 py-2.5">
               <span className="text-xs font-medium text-slate-400">Filter:</span>
               <select
+                value={lumpsumMonth}
+                onChange={(e) =>
+                  setLumpsumFilterMonth(e.target.value === viewedMonthKey ? null : e.target.value)
+                }
+                aria-label="Month"
+                className="rounded-lg border border-slate-300 px-2 py-1 text-xs text-slate-600 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+              >
+                <option value="all">All time</option>
+                {lumpsumMonthOptions.map((m) => (
+                  <option key={m} value={m}>
+                    {monthKeyLabel(m)}
+                  </option>
+                ))}
+              </select>
+              <select
                 value={lumpsumFilterOwner}
                 onChange={(e) => setLumpsumFilterOwner(e.target.value as "all" | Owner)}
                 className="rounded-lg border border-slate-300 px-2 py-1 text-xs text-slate-600 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
@@ -1527,7 +1667,8 @@ export default function SIPCalendarClient({
                   {filteredLumpsums.length === 0 && (
                     <tr>
                       <td colSpan={5} className="px-4 py-6 text-center text-slate-400">
-                        No lumpsum purchases match the selected filters.
+                        No lumpsum purchases{lumpsumMonth === "all" ? "" : ` in ${monthKeyLabel(lumpsumMonth)}`} match the
+                        selected filters.
                       </td>
                     </tr>
                   )}
@@ -1553,6 +1694,17 @@ export default function SIPCalendarClient({
                     </tr>
                   ))}
                 </tbody>
+                {filteredLumpsums.length > 0 && (
+                  <tfoot>
+                    <tr className="border-t border-slate-200 font-semibold text-slate-900">
+                      <td className="px-4 py-3" colSpan={2}>
+                        Total ({filteredLumpsums.length} row{filteredLumpsums.length === 1 ? "" : "s"})
+                      </td>
+                      <td className="px-4 py-3">{formatRupees(filteredLumpsumTotal)}</td>
+                      <td colSpan={2} />
+                    </tr>
+                  </tfoot>
+                )}
               </table>
             </div>
           </div>
